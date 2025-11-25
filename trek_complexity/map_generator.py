@@ -2,21 +2,16 @@
 # -*- coding: utf-8 -*-
 """
 Генератор интерактивной карты маршрута
-БЕЗ ЛЕГЕНДЫ С БАЛЛАМИ ЗА ПРЕПЯТСТВИЯ (по требованию)
+С ПОЛНЫМ отображением всех ЛП, terrain и водных объектов
 """
 
 import folium
 import numpy as np
-from .constants import TERRAIN_MAPPING
-from .categorizer import TrackSegmentCategorizer
-from .utils import calculate_elevation_gain  # Если нужно
-
-
-# map_generator.py — ПОЛНАЯ ВЕРСИЯ С ВСЕМИ ЛП (2025–2026)
-import folium
-import numpy as np
 import geopandas as gpd
 from shapely.geometry import Point
+from .constants import TERRAIN_MAPPING
+from .categorizer import CATEGORY_CRITERIA
+
 
 class MapGenerator:
     def __init__(self, analyzer):
@@ -31,28 +26,37 @@ class MapGenerator:
 
         m = folium.Map(location=center, zoom_start=11, tiles=None)
         folium.TileLayer('openstreetmap', name='OSM').add_to(m)
-        folium.TileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-                         attr='Esri', name='Спутник').add_to(m)
+        folium.TileLayer(
+            'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+            attr='Esri', name='Спутник'
+        ).add_to(m)
 
-        # Буферы
+        # === 1. БУФЕРЫ ===
         self._add_buffers(m)
 
-        # Трек
+        # === 2. ТРЕК ===
         self._add_track_gradient(m)
+
+        # === 3. КАТЕГОРИЗИРОВАННЫЕ СЕГМЕНТЫ (с траверсами!) ===
         self._add_categorized_segments(m)
 
-        # ВСЕ ЛОКАЛЬНЫЕ ПРЕПЯТСТВИЯ
-        self._add_passes_and_saddles(m)      # Перевалы
-        self._add_peaks(m)                   # Вершины
-        self._add_canyons(m)                 # Каньоны
-        self._add_crossings(m)               # Переправы
-        # self._add_water_routes(m)            # Водные участки
+        # === 4. ЛОКАЛЬНЫЕ ПРЕПЯТСТВИЯ ИЗ OSM ===
+        self._add_passes_and_saddles(m)
+        self._add_peaks(m)
+        self._add_canyons(m)
+        self._add_crossings(m)
 
-        # Протяженные препятствия
-        self._add_terrain(m)
-        self._add_terrain_intersections(m)
+        # === 5. ВОДНЫЕ ОБЪЕКТЫ (РЕКИ) ===
+        self._add_rivers(m)
 
-        # Легенда
+        # === 6. ГРЕБНИ ИЗ OSM ===
+        self._add_ridges(m)
+
+        # === 7. ПРОТЯЖЕННЫЕ ПРЕПЯТСТВИЯ ===
+        self._add_terrain(m)  # Все полигоны terrain из OSM
+        self._add_terrain_intersections(m)  # Пересечения трека с terrain
+
+        # === 8. ЛЕГЕНДА ===
         if self.analyzer.scores:
             self._add_legend(m)
 
@@ -60,9 +64,8 @@ class MapGenerator:
         return m
 
     def _add_buffers(self, m):
-        """Безопасное создание буферов — работает с LineString и MultiLineString"""
+        """Безопасное создание буферов"""
         try:
-            # Пробуем через track_line (теперь всегда LineString)
             track_utm = gpd.GeoDataFrame(
                 geometry=[self.analyzer.track_line],
                 crs="EPSG:4326"
@@ -71,7 +74,6 @@ class MapGenerator:
             track_utm = track_utm.to_crs(utm_crs)
         except Exception as e:
             print(f"estimate_utm_crs() не сработал, используем fallback: {e}")
-            # Fallback: берём центр трека
             center_lon = self.analyzer.track_line.centroid.x
             center_lat = self.analyzer.track_line.centroid.y
             zone = int((center_lon + 180) / 6) + 1
@@ -100,81 +102,8 @@ class MapGenerator:
             popup=f"<b>Зона отображения</b><br>Радиус: {self.analyzer.display_radius_km:.1f} км"
         ).add_to(folium.FeatureGroup(name=f"Зона отображения (±{self.analyzer.display_radius_km:.1f} км)", show=False).add_to(m))
 
-    def _add_passes_and_saddles(self, m):
-        if self.analyzer.passes_gdf is None: return
-        z = self.analyzer.zachet_radius_km
-        d = self.analyzer.display_radius_km
-
-        visited = folium.FeatureGroup(name=f"Перевалы (зачтено, ±{z:.1f} км)", show=True)
-        nearby  = folium.FeatureGroup(name=f"Перевалы рядом (±{d:.1f} км)", show=False)
-
-        for _, row in self.analyzer.visited_passes.iterrows():
-            folium.Marker(
-                [row.geometry.y, row.geometry.x],
-                icon=folium.Icon(color="darkgreen", icon="flag", prefix="fa"),
-                popup=folium.Popup(f"<b>{row['name']}</b><br>Перевал зачтён", max_width=300)
-            ).add_to(visited)
-
-        for _, row in self.analyzer.nearby_passes.iterrows():
-            folium.Marker(
-                [row.geometry.y, row.geometry.x],
-                icon=folium.Icon(color="orange", icon="info-sign"),
-                popup=folium.Popup(f"<b>{row['name']}</b><br>Рядом: {row['distance_m']:.0f} м", max_width=300)
-            ).add_to(nearby)
-
-        visited.add_to(m); nearby.add_to(m)
-
-    def _add_peaks(self, m):
-        if self.analyzer.peaks_gdf is None: return
-        z = self.analyzer.zachet_radius_km
-        d = self.analyzer.display_radius_km
-
-        visited = folium.FeatureGroup(name=f"Вершины (зачтено, ±{z:.1f} км)", show=True)
-        nearby  = folium.FeatureGroup(name=f"Вершины рядом (±{d:.1f} км)", show=False)
-
-        for _, row in self.analyzer.visited_peaks.iterrows():
-            ele = float(row['ele'] or 0)
-            folium.Marker(
-                [row.geometry.y, row.geometry.x],
-                icon=folium.Icon(color="darkblue", icon="mountain", prefix="fa"),
-                popup=folium.Popup(f"<b>{row['name']}</b><br>Высота: {ele:.0f} м<br>Зачтена", max_width=300)
-            ).add_to(visited)
-
-        for _, row in self.analyzer.nearby_peaks.iterrows():
-            ele = float(row['ele'] or 0)
-            folium.Marker(
-                [row.geometry.y, row.geometry.x],
-                icon=folium.Icon(color="lightblue", icon="info-sign"),
-                popup=folium.Popup(f"<b>{row['name']}</b><br>Высота: {ele:.0f} м<br>{row['distance_m']:.0f} м", max_width=300)
-            ).add_to(nearby)
-
-        visited.add_to(m); nearby.add_to(m)
-
-    def _add_canyons(self, m):
-        if self.analyzer.canyons_gdf is None or self.analyzer.canyons_gdf.empty: return
-        layer = folium.FeatureGroup(name=f"Каньоны", show=True)
-        for _, row in self.analyzer.canyons_gdf.iterrows():
-            folium.PolyLine(
-                locations=[(lat, lon) for lon, lat in row.geometry.coords],
-                color="purple", weight=5, opacity=0.8,
-                popup=folium.Popup(f"<b>Каньон:</b> {row['name']}", max_width=200)
-            ).add_to(layer)
-        layer.add_to(m)
-
-    def _add_crossings(self, m):
-        if not hasattr(self.analyzer, 'visited_crossings') or self.analyzer.visited_crossings.empty: return
-        layer = folium.FeatureGroup(name="Переправы", show=True)
-        for _, row in self.analyzer.visited_crossings.iterrows():
-            folium.CircleMarker(
-                location=[row.geometry.y, row.geometry.x],
-                radius=8, color="red", fill_color="darkred", fill_opacity=0.9,
-                popup=folium.Popup(f"<b>Переправа</b><br>{row.get('name', 'Река')}", max_width=200)
-            ).add_to(layer)
-        layer.add_to(m)
-
-
     def _add_track_gradient(self, m: folium.Map):
-        """Добавить трек с градиентом высоты"""
+        """Трек с градиентом высоты"""
         track_layer = folium.FeatureGroup(name='🥾 Маршрут', show=True)
         gradients = self._calculate_gradient()
 
@@ -204,11 +133,9 @@ class MapGenerator:
         track_layer.add_to(m)
 
     def _add_categorized_segments(self, m: folium.Map):
-        """Добавить категорированные участки трека"""
-        categorizer = TrackSegmentCategorizer(
-            self.analyzer.track_points,
-            self.analyzer.terrain_gdf
-        )
+        """Категоризированные участки с траверсами"""
+        if not self.analyzer.categorized_segments:
+            return
 
         category_colors = {
             'н/к': '#D3D3D3',
@@ -221,88 +148,193 @@ class MapGenerator:
         }
 
         # Все участки (включая н/к)
-        all_segments = categorizer.categorize_segments(
-            min_segment_length_m=50,
-            include_noncategorized=True
-        )
+        all_layer = folium.FeatureGroup(name='📏 Все участки', show=False)
 
-        if all_segments:
-            all_layer = folium.FeatureGroup(name='📏 Все участки', show=False)
+        for seg in self.analyzer.categorized_segments:
+            coords = [[self.analyzer.track_points[i]['lat'],
+                      self.analyzer.track_points[i]['lon']]
+                     for i in range(seg.start_idx, seg.end_idx + 1)]
 
-            for seg in all_segments:
-                coords = [[self.analyzer.track_points[i]['lat'],
-                          self.analyzer.track_points[i]['lon']]
-                         for i in range(seg.start_idx, seg.end_idx + 1)]
+            color = category_colors.get(seg.category, '#808080')
+            weight = 4 if seg.category == 'н/к' else 8
+            opacity = 0.4 if seg.category == 'н/к' else 0.7
 
-                color = category_colors.get(seg.category, '#808080')
-                weight = 4 if seg.category == 'н/к' else 8
-                opacity = 0.4 if seg.category == 'н/к' else 0.7
+            # Подготовка popup
+            segment_type = "Траверс гребня" if seg.is_traverse else "Участок"
+            confidence = seg.get_confidence_label()
+            
+            popup_html = f"""
+            <div style="font-family: Arial; font-size: 12px;">
+                <b>{'🏔️ ' if seg.is_traverse else '📍 '}{segment_type} {seg.category}</b><br>
+                Длина: {seg.length_m:.0f} м<br>
+                Набор: {seg.ascent_m:.0f} м<br>
+                Уклон: {seg.slope_degrees:.1f}°<br>
+                Время: {seg.estimated_time_hours:.1f} ч<br>
+                Местность: {seg.terrain_type}<br>
+                {'<b>Траверс гребня!</b><br>' if seg.is_traverse else ''}
+                Уверенность: {confidence} ({seg.criteria_met}/{seg.total_criteria})<br>
+                <hr>
+                <small>{CATEGORY_CRITERIA.get(seg.category, {}).get('description', '')}</small>
+            </div>
+            """
 
-                popup_html = f"""
-                <div style="font-family: Arial; font-size: 12px;">
-                    <b>{'Некатегорийный участок' if seg.category == 'н/к' 
-                        else f'Участок {seg.category}'}</b><br>
-                    Длина: {seg.length_m:.0f} м<br>
-                    Набор: {seg.ascent_m:.0f} м<br>
-                    Уклон: {seg.slope_degrees:.1f}°<br>
-                    Время: {seg.estimated_time_hours:.1f} ч<br>
-                    <hr>
-                    <small>{categorizer.CATEGORY_CRITERIA[seg.category]['description']}</small>
-                </div>
-                """
+            folium.PolyLine(
+                coords,
+                color=color,
+                weight=weight,
+                opacity=opacity,
+                popup=folium.Popup(popup_html, max_width=300),
+                tooltip=f"{segment_type} {seg.category} ({seg.length_m:.0f}м)"
+            ).add_to(all_layer)
 
-                folium.PolyLine(
-                    coords,
-                    color=color,
-                    weight=weight,
-                    opacity=opacity,
-                    popup=folium.Popup(popup_html, max_width=300),
-                    tooltip=f"{seg.category} ({seg.length_m:.0f}м)"
-                ).add_to(all_layer)
+        all_layer.add_to(m)
 
-            all_layer.add_to(m)
-
-        # Только препятствия
-        obstacle_segments = categorizer.categorize_segments(
-            min_segment_length_m=100,
-            include_noncategorized=False
-        )
-
-        if obstacle_segments:
+        # Только препятствия (включая траверсы)
+        obstacles = [s for s in self.analyzer.categorized_segments if s.is_obstacle()]
+        
+        if obstacles:
             obstacles_layer = folium.FeatureGroup(name='⚠️ Локальные препятствия', show=True)
 
-            for seg in obstacle_segments:
+            for seg in obstacles:
                 coords = [[self.analyzer.track_points[i]['lat'],
                           self.analyzer.track_points[i]['lon']]
                          for i in range(seg.start_idx, seg.end_idx + 1)]
 
                 color = category_colors.get(seg.category, '#FF0000')
 
+                segment_type = "ТРАВЕРС ГРЕБНЯ" if seg.is_traverse else "ЛП"
+                
                 popup_html = f"""
                 <div style="font-family: Arial; font-size: 13px;">
-                    <b>🚩 ЛОКАЛЬНОЕ ПРЕПЯТСТВИЕ {seg.category}</b><br>
-                    Длина: {seg.length_m:.0f} м<br>
+                    <b>{'🏔️' if seg.is_traverse else '🚩'} {segment_type} {seg.category}</b><br>
+                    Длина: {seg.length_m:.0f} м ({seg.length_m/1000:.2f} км)<br>
                     Набор: {seg.ascent_m:.0f} м<br>
                     Уклон: {seg.slope_degrees:.1f}°<br>
                     Время: {seg.estimated_time_hours:.1f} ч<br>
+                    {'<b>Идёт вдоль гребня!</b><br>' if seg.near_ridge else ''}
                     <hr>
-                    <small>{categorizer.CATEGORY_CRITERIA[seg.category]['description']}</small>
+                    <small>{CATEGORY_CRITERIA.get(seg.category, {}).get('description', '')}</small>
                 </div>
                 """
 
                 folium.PolyLine(
                     coords,
                     color=color,
-                    weight=8,
-                    opacity=0.8,
+                    weight=10 if seg.is_traverse else 8,
+                    opacity=0.9,
                     popup=folium.Popup(popup_html, max_width=300),
-                    tooltip=f"ЛП {seg.category} ({seg.length_m:.0f}м)"
+                    tooltip=f"{segment_type} {seg.category} ({seg.length_m:.0f}м)"
                 ).add_to(obstacles_layer)
 
             obstacles_layer.add_to(m)
 
+    def _add_passes_and_saddles(self, m):
+        if self.analyzer.passes_gdf is None or self.analyzer.passes_gdf.empty: return
+        z = self.analyzer.zachet_radius_km
+        d = self.analyzer.display_radius_km
+
+        visited = folium.FeatureGroup(name=f"🚩 Перевалы (зачтено, ±{z:.1f} км)", show=True)
+        nearby  = folium.FeatureGroup(name=f"Перевалы рядом (±{d:.1f} км)", show=False)
+
+        for _, row in self.analyzer.visited_passes.iterrows():
+            folium.Marker(
+                [row.geometry.y, row.geometry.x],
+                icon=folium.Icon(color="darkgreen", icon="flag", prefix="fa"),
+                popup=folium.Popup(f"<b>{row['name']}</b><br>Перевал зачтён<br>Категория: {row.get('category', 'н/к')}", max_width=300)
+            ).add_to(visited)
+
+        for _, row in self.analyzer.nearby_passes.iterrows():
+            folium.Marker(
+                [row.geometry.y, row.geometry.x],
+                icon=folium.Icon(color="orange", icon="info-sign"),
+                popup=folium.Popup(f"<b>{row['name']}</b><br>Рядом: {row['distance_m']:.0f} м", max_width=300)
+            ).add_to(nearby)
+
+        visited.add_to(m); nearby.add_to(m)
+
+    def _add_peaks(self, m):
+        if self.analyzer.peaks_gdf is None or self.analyzer.peaks_gdf.empty: return
+        z = self.analyzer.zachet_radius_km
+        d = self.analyzer.display_radius_km
+
+        visited = folium.FeatureGroup(name=f"⛰️ Вершины (зачтено, ±{z:.1f} км)", show=True)
+        nearby  = folium.FeatureGroup(name=f"Вершины рядом (±{d:.1f} км)", show=False)
+
+        for _, row in self.analyzer.visited_peaks.iterrows():
+            ele = float(row['ele'] or 0)
+            folium.Marker(
+                [row.geometry.y, row.geometry.x],
+                icon=folium.Icon(color="darkblue", icon="mountain", prefix="fa"),
+                popup=folium.Popup(f"<b>{row['name']}</b><br>Высота: {ele:.0f} м<br>Зачтена", max_width=300)
+            ).add_to(visited)
+
+        for _, row in self.analyzer.nearby_peaks.iterrows():
+            ele = float(row['ele'] or 0)
+            folium.Marker(
+                [row.geometry.y, row.geometry.x],
+                icon=folium.Icon(color="lightblue", icon="info-sign"),
+                popup=folium.Popup(f"<b>{row['name']}</b><br>Высота: {ele:.0f} м<br>{row['distance_m']:.0f} м", max_width=300)
+            ).add_to(nearby)
+
+        visited.add_to(m); nearby.add_to(m)
+
+    def _add_canyons(self, m):
+        if self.analyzer.canyons_gdf is None or self.analyzer.canyons_gdf.empty: return
+        layer = folium.FeatureGroup(name=f"🏔️ Каньоны", show=True)
+        for _, row in self.analyzer.canyons_gdf.iterrows():
+            folium.PolyLine(
+                locations=[(lat, lon) for lon, lat in row.geometry.coords],
+                color="purple", weight=5, opacity=0.8,
+                popup=folium.Popup(f"<b>Каньон:</b> {row['name']}", max_width=200)
+            ).add_to(layer)
+        layer.add_to(m)
+
+    def _add_crossings(self, m):
+        if not hasattr(self.analyzer, 'visited_crossings') or self.analyzer.visited_crossings.empty: return
+        layer = folium.FeatureGroup(name="🌊 Переправы", show=True)
+        for _, row in self.analyzer.visited_crossings.iterrows():
+            folium.CircleMarker(
+                location=[row.geometry.y, row.geometry.x],
+                radius=8, color="red", fill_color="darkred", fill_opacity=0.9,
+                popup=folium.Popup(f"<b>Переправа</b><br>{row.get('name', 'Река')}", max_width=200)
+            ).add_to(layer)
+        layer.add_to(m)
+
+    def _add_rivers(self, m):
+        """Отображение рек из OSM (с которыми пересекается трек)"""
+        if self.analyzer.rivers_gdf is None or self.analyzer.rivers_gdf.empty: return
+        
+        # Фильтруем только те реки, которые пересекаются с треком
+        intersecting_rivers = self.analyzer.rivers_gdf[
+            self.analyzer.rivers_gdf.intersects(self.analyzer.track_line)
+        ]
+        
+        if intersecting_rivers.empty: return
+        
+        layer = folium.FeatureGroup(name="💧 Реки (пересечения)", show=True)
+        for _, row in intersecting_rivers.iterrows():
+            folium.PolyLine(
+                locations=[(lat, lon) for lon, lat in row.geometry.coords],
+                color="blue", weight=3, opacity=0.6,
+                popup=folium.Popup(f"<b>Река:</b> {row['name']}", max_width=200)
+            ).add_to(layer)
+        layer.add_to(m)
+
+    def _add_ridges(self, m):
+        """Отображение гребней из OSM"""
+        if self.analyzer.ridges_gdf is None or self.analyzer.ridges_gdf.empty: return
+        
+        layer = folium.FeatureGroup(name="🏔️ Гребни (OSM)", show=False)
+        for _, row in self.analyzer.ridges_gdf.iterrows():
+            folium.PolyLine(
+                locations=[(lat, lon) for lon, lat in row.geometry.coords],
+                color="brown", weight=2, opacity=0.5, dashArray='5, 5',
+                popup=folium.Popup(f"<b>Гребень:</b> {row['name']}", max_width=200)
+            ).add_to(layer)
+        layer.add_to(m)
+
     def _add_terrain(self, m: folium.Map):
-        """Добавить рельеф"""
+        """Добавить ВСЕ полигоны terrain из OSM"""
         terrain_layer = folium.FeatureGroup(name='🌳 Рельеф (OSM)', show=False)
 
         for terrain_type, gdf in self.analyzer.terrain_gdf.items():
@@ -327,11 +359,11 @@ class MapGenerator:
 
                 folium.GeoJson(
                     row.geometry,
-                    style_function=lambda x, color=style['color'], opacity=style['opacity']: {
+                    style_function=lambda x, color=style['color']: {
                         'fillColor': color,
                         'color': 'black',
                         'weight': 1,
-                        'fillOpacity': opacity,
+                        'fillOpacity': 0.3,
                         'opacity': 0.8
                     },
                     popup=folium.Popup(popup_html, max_width=250),
@@ -343,7 +375,7 @@ class MapGenerator:
         terrain_layer.add_to(m)
 
     def _add_terrain_intersections(self, m: folium.Map):
-        """Добавить пересечения трека с рельефом"""
+        """Пересечения трека с terrain (выделенные участки)"""
         if self.analyzer.intersections_gdf is None or self.analyzer.intersections_gdf.empty:
             return
 
@@ -383,10 +415,7 @@ class MapGenerator:
         intersections_layer.add_to(m)
 
     def _add_legend(self, m: folium.Map):
-        """
-        Добавить СКРЫВАЕМУЮ легенду (только категория и основные баллы)
-        БЕЗ информации о баллах за типы препятствий
-        """
+        """Скрываемая легенда"""
         legend_html = f"""
         <div id="route-legend" style="
             position: fixed; 

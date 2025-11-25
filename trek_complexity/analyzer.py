@@ -20,7 +20,7 @@ import time
 from requests.exceptions import HTTPError, RequestException
 
 from .constants import *
-from .models import RouteScore, CalculationResults, LPCalculationResult, PPCalculationResult, ObstacleDetail
+from .models import RouteScore, CalculationResults, LPCalculationResult, PPCalculationResult, ObstacleDetail, TrackSegmentCategory
 from .logger import Logger
 from .strategies import *
 from .categorizer import TrackSegmentCategorizer
@@ -75,7 +75,7 @@ class HikingComplexityAnalyzer:
         self.visited_peaks: pd.DataFrame = pd.DataFrame()
         self.visited_canyons: pd.DataFrame = pd.DataFrame()
         self.visited_crossings: pd.DataFrame = pd.DataFrame()   # точки пересечения трека с реками
-        self.visited_traverses: List[Dict] = []                 # автообнаруженные траверсы (список словарей)
+        self.categorized_segments: List[TrackSegmentCategory] = []
 
         # === БЛИЗКИЕ, но НЕ зачтённые (в радиусе display_radius_km) ===
         self.nearby_passes: pd.DataFrame = pd.DataFrame()
@@ -200,9 +200,9 @@ out geom;
             return default
 
     def _process_osm(self, osm_data: dict):
+        """Обработка данных OSM с учётом гребней"""
         from shapely.geometry import LineString, Point
 
-        # Инициализация пустых GeoDataFrame с правильной структурой
         empty_point_gdf = gpd.GeoDataFrame(
             columns=['name', 'ele', 'category', 'geometry'], crs="EPSG:4326"
         )
@@ -214,8 +214,9 @@ out geom;
         self.peaks_gdf = empty_point_gdf.copy()
         self.canyons_gdf = empty_line_gdf.copy()
         self.rivers_gdf = empty_line_gdf.copy()
+        self.ridges_gdf = empty_line_gdf.copy()  # ← НОВОЕ!
 
-        passes, peaks, canyons, rivers = [], [], [], []
+        passes, peaks, canyons, rivers, ridges = [], [], [], [], []
 
         for el in osm_data.get('elements', []):
             if 'tags' not in el:
@@ -229,7 +230,6 @@ out geom;
             if el['type'] == 'node' and 'lon' in el and 'lat' in el:
                 point = Point(el['lon'], el['lat'])
 
-                # Перевалы и седловины
                 if tags.get('mountain_pass') == 'yes' or tags.get('natural') == 'saddle':
                     passes.append({
                         'name': name,
@@ -238,7 +238,6 @@ out geom;
                         'geometry': point
                     })
 
-                # Вершины
                 elif tags.get('natural') == 'peak':
                     peaks.append({
                         'name': name,
@@ -258,13 +257,16 @@ out geom;
                 if tags.get('natural') == 'canyon' or tags.get('waterway') == 'canyon':
                     canyons.append({'name': name, 'geometry': line})
 
-                # Реки и ручьи — для переправ
+                # Реки
                 elif tags.get('waterway') in ('river', 'stream', 'canal', 'ditch'):
-                    # Фильтр: только значимые реки (длина > 200 м в градусах)
-                    if line.length > 0.002:  # ~200–300 м
+                    if line.length > 0.002:  # ~200-300 м
                         rivers.append({'name': name or 'Река', 'geometry': line})
 
-        # Заполняем GeoDataFrame только если есть данные
+                # ← НОВОЕ: Гребни (ridge/arete)
+                elif tags.get('natural') in ('ridge', 'arete'):
+                    ridges.append({'name': name or 'Гребень', 'geometry': line})
+
+        # Заполняем GeoDataFrame
         if passes:
             self.passes_gdf = gpd.GeoDataFrame(passes, crs="EPSG:4326")
         if peaks:
@@ -273,90 +275,56 @@ out geom;
             self.canyons_gdf = gpd.GeoDataFrame(canyons, crs="EPSG:4326")
         if rivers:
             self.rivers_gdf = gpd.GeoDataFrame(rivers, crs="EPSG:4326")
+        if ridges: 
+            self.ridges_gdf = gpd.GeoDataFrame(ridges, crs="EPSG:4326")
 
         print(f"OSM загружено:")
         print(f"  Перевалы: {len(passes)}")
         print(f"  Вершины:  {len(peaks)}")
         print(f"  Каньоны:  {len(canyons)}")
         print(f"  Реки:     {len(rivers)} (для переправ)")
+        print(f"  Гребни:   {len(ridges)} (для траверсов)")
 
-
-    # В классе HikingComplexityAnalyzer
-    def _detect_traverses(self, min_length_km=1.0, max_ele_change=300.0):
-        """
-        Простое и правильное обнаружение траверсов по Методике 2023
-        Без привязки к ridge — только по профилю трека
-        """
-        traverses = []
-        i = 0
-        n = len(self.track_points)
+    def categorize_track_segments(self):
+        """Категоризация всех сегментов трека с автоопределением траверсов"""
+        print("\n=== Категоризация сегментов трека ===")
         
-        while i < n:
-            start_i = i
-            ele_values = []
-            segment_length = 0.0
-            
-            # Собираем точки пока не выйдем за пределы перепада
-            while i < n:
-                p = self.track_points[i]
-                ele_values.append(p['ele'])
-                
-                if i > start_i:
-                    prev_p = self.track_points[i-1]
-                    segment_length += haversine_distance(prev_p, p)
-                
-                i += 1
-                
-                # Проверяем перепад высоты на текущем участке
-                if len(ele_values) > 10:  # минимум 10 точек
-                    ele_diff = max(ele_values) - min(ele_values)
-                    if ele_diff > max_ele_change:
-                        i -= 1  # откатываем последнюю точку
-                        break
-            
-            length_km = segment_length / 1000.0
-            
-            if length_km >= min_length_km:
-                ele_change = max(ele_values) - min(ele_values)
-                category = self._categorize_traverse(length_km, ele_change)
-                
-                if category != 'н/к':
-                    name = f"Траверс гребня ({length_km:.1f} км, перепад {ele_change:.0f} м)"
-                    print(f"Найден траверс: {name} → {category}")
-                    
-                    traverses.append({
-                        'name': name,
-                        'length_km': length_km,
-                        'elevation_change': ele_change,
-                        'category': category,
-                        'start_idx': start_i,
-                        'end_idx': i-1
-                    })
-            
-            # Сдвигаемся вперёд хотя бы на 10 точек, чтобы не застревать
-            i = max(i, start_i + 10)
-
-        print(f"Всего найдено траверсов: {len(traverses)}")
-        return traverses
-
-    def _categorize_traverse(self, length_km: float, elevation_change: float) -> str:
-        """Категоризация траверса по TABLE_2_LP['traverse']"""
-        if length_km < 3 and elevation_change < 100:  # Мин для н/к
-            return None
-        # Логика по TABLE_2_LP: н/к (длина>=3km), 1А (перепад>=100), etc.
-        if length_km >= 3 and elevation_change < 100:
-            return 'н/к'
-        elif elevation_change >= 100 and elevation_change < 200:
-            return '1А'
-        elif elevation_change >= 200 and elevation_change < 300:
-            return '1Б'
-        elif elevation_change >= 300 and elevation_change < 400:
-            return '2А'
-        elif elevation_change >= 400 and elevation_change < 500:
-            return '2Б'
-        elif elevation_change >= 500:
-            return '3А' if elevation_change < 600 else '3Б'
-        return None
+        from .categorizer import TrackSegmentCategorizer
+        
+        categorizer = TrackSegmentCategorizer(
+            track_points=self.track_points,
+            terrain_gdf=self.terrain_gdf,
+            ridges_gdf=self.ridges_gdf
+        )
+        
+        # Получаем ВСЕ сегменты (включая н/к)
+        all_segments = categorizer.categorize_segments(
+            min_segment_length_m=50,
+            include_noncategorized=True,
+            detect_traverses=True
+        )
+        
+        self.categorized_segments = all_segments
+        
+        # Фильтруем только препятствия (для ЛП)
+        obstacles = [s for s in all_segments if s.is_obstacle()]
+        
+        # Выделяем траверсы
+        traverses = [s for s in obstacles if s.is_traverse]
+        
+        print(f"Найдено сегментов: {len(all_segments)}")
+        print(f"  - Препятствий (ЛП): {len(obstacles)}")
+        print(f"  - Траверсов гребней: {len(traverses)}")
+        
+        if traverses:
+            print("\nОбнаруженные траверсы:")
+            for i, t in enumerate(traverses, 1):
+                conf_label = t.get_confidence_label()
+                ridge_mark = " (вдоль гребня OSM)" if t.near_ridge else ""
+                print(f"  {i}. {t.category} к.т.: {t.length_m/1000:.2f} км, "
+                      f"уклон {t.slope_degrees:.1f}°, {conf_label} уверенность{ridge_mark}")
+        
+        return all_segments
 
     def _element_to_geometry(self, element):
         """Вспомогательная функция — безопасно превращает way/relation → LineString/Polygon"""
@@ -386,13 +354,10 @@ out geom;
     # ПРОВЕРКА ПРЕПЯТСТВИЙ
     # ========================================================================
     def check_obstacles(self):
-        """
-        Единая точка обработки ВСЕХ локальных препятствий (ЛП) по Методике 2023.
-        Все ЛП зачтённые — в радиусе 300 м (zachet_radius_km).
-        """
+        """Проверка всех локальных препятствий"""
         print("=== Проверка локальных препятствий (ЛП) ===")
 
-        # === 1. Точечные и линейные ЛП из OSM (перевалы, вершины, каньоны) ===
+        # 1-3. Точечные и линейные ЛП из OSM (как раньше)
         for obj_type, gdf_attr in [
             ('pass',   'passes_gdf'),
             ('peak',   'peaks_gdf'),
@@ -410,7 +375,7 @@ out geom;
                 setattr(self, f"nearby_{obj_type}s",  nearby)
                 print(f"{obj_type.capitalize()}s: {len(visited)} зачтено, {len(nearby)} рядом")
 
-        # === 2. Переправы (пересечения с реками) ===
+        # 2. Переправы
         if self.rivers_gdf is not None and not self.rivers_gdf.empty:
             intersections = []
             for _, river in self.rivers_gdf.iterrows():
@@ -432,20 +397,8 @@ out geom;
         else:
             self.visited_crossings = gpd.GeoDataFrame(columns=['geometry', 'name'], crs="EPSG:4326")
 
-        # === 3. Траверсы хребта (автообнаружение) ===
-        print("\nАвтообнаружение траверсов хребта...")
-        self._detect_traverses()
-
-        # Фильтруем только те, что соответствуют Методике 2023
-        self.visited_traverses = [
-            t for t in self.traverse_sections
-            if t['length_km'] >= 3.0 and t['elevation_change'] >= 300
-        ]
-
-        print(f"Зачтено траверсов: {len(self.visited_traverses)}")
-        for i, t in enumerate(self.visited_traverses, 1):
-            ridge = " (вдоль гребня OSM)" if t.get('near_ridge') else ""
-            print(f"  {i}. {t['name']}: {t['length_km']:.2f} км, ±{t['elevation_change']} м{ridge}")
+        # === 3. НОВОЕ: Категоризация сегментов (включая траверсы) ===
+        self.categorize_track_segments()
 
         print("=== Проверка ЛП завершена ===\n")
     # ========================================================================
@@ -453,7 +406,7 @@ out geom;
     # ========================================================================
 
     def calculate_complexity(self) -> CalculationResults:
-        """Расчет категории сложности без логирования"""
+        """Расчёт категории сложности с учётом сегментов-траверсов"""
         if not self.track_line:
             raise ValueError("GPX не загружен")
 
@@ -463,11 +416,9 @@ out geom;
         # ШАГ 1: Предварительная категория
         preliminary_category = self._determine_preliminary_category(L_mar)
 
-        # ШАГ 2: Локальные препятствия
+        # ШАГ 2: Локальные препятствия (с траверсами из сегментов!)
         lp_results = {}
-        lp_details = []
         LP_b = 0.0
-        lp_results = {}
 
         for obstacle_type, strategy in self.strategies.items():
             obstacles_gdf = self._get_obstacles_for_type(obstacle_type)
@@ -475,7 +426,6 @@ out geom;
             if obstacles_gdf is not None and len(obstacles_gdf) > 0:
                 print(f"Обрабатываем {obstacle_type}: {len(obstacles_gdf)} шт.")
                 
-                # Для вершин передаём track_points (для перепада высот)
                 extra_arg = self.track_points if obstacle_type == 'peak' else None
                 
                 result = strategy.calculate_balls(obstacles_gdf, preliminary_category, extra_arg)
@@ -484,34 +434,26 @@ out geom;
 
         print(f"Итого баллов за ЛП: {LP_b:.1f}")
 
-        # ШАГ 3: Протяженные препятствия
+        # ШАГ 3-9: Остальные расчёты (как раньше)
         pp_results = self._calculate_pp_details()
-
-        # ШАГ 4: Географический район
+        
         region_data = TABLE_3_REGIONS.get(self.region_code, {'K_t': 1.0, 'G': 1, 'name': 'Неизвестный'})
         K_t = region_data['K_t']
         G = region_data['G']
 
-        # ШАГ 5: ПП_б
         PP_or = pp_results.total_score if pp_results else 0.0
         L = TABLE_1_REQUIREMENTS[preliminary_category]['min_km']
         PP_b = K_t * PP_or * (L_mar / L)
 
-        # ШАГ 6: Набор высоты
         delta_H_km = ascent / 1000.0
         K_v = 1 + (delta_H_km / 12)
 
-        # ШАГ 7: Автономность
         autonomy_data = TABLE_4_AUTONOMY[self.autonomy_level]
         A = autonomy_data['A']
 
-        # ШАГ 8: Район
         R_b = G * K_v * A
-
-        # ШАГ 9: Итого
         KS_b = LP_b + PP_b + R_b
 
-        # ШАГ 10: Категория
         final_category = self._determine_category(L_mar, KS_b)
 
         scores = RouteScore(
@@ -528,9 +470,7 @@ out geom;
             G=G,
             K_v=K_v,
             A=A,
-            region_name=region_data['name'],
-            lp_details=lp_details,
-            pp_details=pp_results.details if pp_results else []
+            region_name=region_data['name']
         )
 
         return CalculationResults(
@@ -544,9 +484,11 @@ out geom;
             lp_results=lp_results,
             pp_results=pp_results,
             total_distance=L_mar,
-            elevation_gain=(ascent, descent)
+            elevation_gain=(ascent, descent),
+            visited_canyons=self.visited_canyons,
+            nearby_canyons=self.nearby_canyons,
+            categorized_segments=self.categorized_segments  # ← НОВОЕ!
         )
-
     def generate_report(self, results: CalculationResults) -> str:
         """Генерация отчета из результатов"""
         self.logger.clear()
@@ -608,41 +550,56 @@ out geom;
 
     # analyzer.py — правильная версия _get_obstacles_for_type
     def _get_obstacles_for_type(self, obstacle_type: str) -> Optional[gpd.GeoDataFrame]:
-        """
-        Возвращает зачтённые ЛП в виде GeoDataFrame.
-        Работает с DataFrame, list[dict] и None.
-        Полностью безопасно.
-        """
+        """Возвращает зачтённые ЛП, включая траверсы из категоризированных сегментов"""
+        
+        # Для траверсов берём из categorized_segments
+        if obstacle_type == 'traverse':
+            traverses = [s for s in self.categorized_segments if s.is_traverse]
+            if not traverses:
+                return None
+            
+            # Преобразуем в формат словарей для GeoDataFrame
+            traverse_dicts = []
+            for t in traverses:
+                coords = [(self.track_points[i]['lon'], self.track_points[i]['lat'])
+                         for i in range(t.start_idx, t.end_idx + 1)]
+                line = LineString(coords)
+                
+                traverse_dicts.append({
+                    'name': f"Траверс гребня ({t.length_m/1000:.1f} км)",
+                    'category': t.category,
+                    'length_km': t.length_m / 1000,
+                    'elevation_change': t.ascent_m,
+                    'geometry': line
+                })
+            
+            return gpd.GeoDataFrame(traverse_dicts, crs="EPSG:4326")
+        
+        # Для остальных типов — как раньше
         mapping = {
             'pass':      self.visited_passes,
             'peak':      self.visited_peaks,
             'canyon':    self.visited_canyons,
             'crossing':  self.visited_crossings,
-            'traverse':  self.visited_traverses,   # ← это список!
         }
 
         raw_obstacles = mapping.get(obstacle_type)
 
-        # === Проверка на пустоту ===
         if raw_obstacles is None:
             return None
 
-        # Если это список (например, траверсы)
         if isinstance(raw_obstacles, list):
             if len(raw_obstacles) == 0:
                 return None
-            # Превращаем список словарей в GeoDataFrame
             try:
                 return gpd.GeoDataFrame(raw_obstacles, crs="EPSG:4326")
             except Exception as e:
                 print(f"Ошибка при создании GDF из списка ({obstacle_type}): {e}")
                 return None
 
-        # Если это DataFrame / GeoDataFrame
         if hasattr(raw_obstacles, 'empty'):
             if raw_obstacles.empty:
                 return None
-            # Приводим к GeoDataFrame, если ещё не
             if not isinstance(raw_obstacles, gpd.GeoDataFrame):
                 try:
                     return gpd.GeoDataFrame(raw_obstacles, crs="EPSG:4326")
@@ -651,7 +608,7 @@ out geom;
             return raw_obstacles
 
         return None
-
+    
     def _determine_preliminary_category(self, L_mar: float) -> int:
         """Определение предварительной категории"""
         for cat in range(6, 0, -1):
