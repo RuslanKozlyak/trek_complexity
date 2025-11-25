@@ -1,0 +1,7 @@
+numpy
+pandas
+shapely
+geopandas
+folium
+gpxpy
+requests
