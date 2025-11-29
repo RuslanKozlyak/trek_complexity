@@ -1,8 +1,8 @@
-# analyzer.py
+# analyzer.py (основной файл — сокращённая версия)
 # -*- coding: utf-8 -*-
 """
 Основной анализатор сложности пешеходных маршрутов
-Часть 1: Загрузка данных и проверка препятствий
+РЕФАКТОРИНГ: разбит на модули
 """
 
 import warnings
@@ -13,24 +13,17 @@ import requests
 import numpy as np
 import pandas as pd
 import geopandas as gpd
-from shapely.geometry import LineString, Point, MultiLineString
-from typing import List, Optional, Dict, Tuple
-import requests
+from shapely.geometry import LineString, Point
+from typing import List, Optional, Dict
 import time
-from requests.exceptions import HTTPError, RequestException
 
 from .constants import *
-from .models import RouteScore, CalculationResults, LPCalculationResult, PPCalculationResult, ObstacleDetail, TrackSegmentCategory
+from .models import RouteScore, CalculationResults, LPCalculationResult, PPCalculationResult, ObstacleDetail
 from .logger import Logger
 from .strategies import *
 from .categorizer import TrackSegmentCategorizer
+from .report_generator import ReportGenerator
 from .utils import *
-
-import numpy as np
-from shapely.geometry import LineString, Point
-import geopandas as gpd
-from typing import List, Dict
-
 
 
 class HikingComplexityAnalyzer:
@@ -38,9 +31,6 @@ class HikingComplexityAnalyzer:
 
     def __init__(self, gpx_path: str, region_code: int = 27,
                  autonomy_level: int = 1,
-                 counted_passes: Optional[List[str]] = None,
-                 counted_peaks: Optional[List[str]] = None,
-                 counted_crossings: Optional[List[str]] = None,
                  osm_buffer_km: float = 10.0,
                  zachet_radius_km: float = 0.3,
                  display_radius_km: float = 1.0):
@@ -48,62 +38,52 @@ class HikingComplexityAnalyzer:
         self.gpx_path = gpx_path
         self.region_code = region_code
         self.autonomy_level = autonomy_level
-        self.counted_passes = counted_passes
-        self.counted_peaks = counted_peaks
-        self.counted_crossings = counted_crossings
         self.osm_buffer_km = osm_buffer_km
         self.zachet_radius_km = zachet_radius_km
         self.display_radius_km = display_radius_km
 
-        # Данные
+        # Данные трека
         self.track_points: List[Dict] = []
         self.track_line: LineString = None
+
+        # OSM данные
         self.terrain_gdf: Dict[str, gpd.GeoDataFrame] = {}
-        self.peaks_gdf: Optional[gpd.GeoDataFrame] = None
         self.passes_gdf: Optional[gpd.GeoDataFrame] = None
+        self.peaks_gdf: Optional[gpd.GeoDataFrame] = None
+        self.canyons_gdf: Optional[gpd.GeoDataFrame] = None
         self.rivers_gdf: Optional[gpd.GeoDataFrame] = None
+        self.ridges_gdf: Optional[gpd.GeoDataFrame] = None
 
-        # === ЗАГРУЖАЕМЫЕ ИЗ OSM (сырые данные) ===
-        self.passes_gdf: Optional[gpd.GeoDataFrame] = None      # перевалы + седловины
-        self.peaks_gdf: Optional[gpd.GeoDataFrame] = None       # вершины
-        self.canyons_gdf: Optional[gpd.GeoDataFrame] = None     # каньоны
-        self.rivers_gdf: Optional[gpd.GeoDataFrame] = None      # реки и ручьи (для переправ)
-        self.ridges_gdf: Optional[gpd.GeoDataFrame] = None      # гребни (ridge/arete) — для траверсов
+        # Зачтённые ЛП
+        self.visited_passes = pd.DataFrame()
+        self.visited_peaks = pd.DataFrame()
+        self.visited_canyons = pd.DataFrame()
+        self.visited_crossings = pd.DataFrame()
 
-        # === ЗАЧТЁННЫЕ ЛП (в радиусе zachet_radius_km = 0.3 км) ===
-        self.visited_passes: pd.DataFrame = pd.DataFrame()
-        self.visited_peaks: pd.DataFrame = pd.DataFrame()
-        self.visited_canyons: pd.DataFrame = pd.DataFrame()
-        self.visited_crossings: pd.DataFrame = pd.DataFrame()   # точки пересечения трека с реками
-        self.categorized_segments: List[TrackSegmentCategory] = []
+        # Близкие, но не зачтённые
+        self.nearby_passes = pd.DataFrame()
+        self.nearby_peaks = pd.DataFrame()
+        self.nearby_canyons = pd.DataFrame()
 
-        # === БЛИЗКИЕ, но НЕ зачтённые (в радиусе display_radius_km) ===
-        self.nearby_passes: pd.DataFrame = pd.DataFrame()
-        self.nearby_peaks: pd.DataFrame = pd.DataFrame()
-        self.nearby_canyons: pd.DataFrame = pd.DataFrame()
+        # Все найденные (для "показать все")
+        self.all_passes = pd.DataFrame()
+        self.all_peaks = pd.DataFrame()
+        self.all_canyons = pd.DataFrame()
 
-        # === ВСПОМОГАТЕЛЬНЫЕ ===
-        self.crossing_points_gdf: Optional[gpd.GeoDataFrame] = None   # GeoDataFrame с точками переправ
-        self.traverse_sections: List[Dict] = []                       # сырые найденные участки (до фильтрации)
-        self.intersections_gdf: Optional[gpd.GeoDataFrame] = None     # устарело — можно удалить
-
-        # Логгер и результаты
-        self.logger = Logger()
+        # Сегменты и результаты
+        self.categorized_segments = []
         self.scores: RouteScore = None
 
-        # Стратегии для ЛП
+        # Стратегии
         self.strategies = {
             'pass': PassStrategy(),
             'peak': PeakStrategy(),
             'crossing': CrossingStrategy(),
             'traverse': TraverseStrategy(),
             'canyon': CanyonStrategy(),
-            'water_route': WaterRouteStrategy(),
         }
 
-    # ========================================================================
-    # ЗАГРУЗКА GPX
-    # ========================================================================
+        self.report_generator = ReportGenerator()
 
     def load_gpx(self):
         """Загрузка GPX трека"""
@@ -124,320 +104,325 @@ class HikingComplexityAnalyzer:
             raise ValueError("GPX пустой или не содержит точек")
 
         self.track_points = points
-
-        # ← ВОТ ГЛАВНОЕ ИСПРАВЛЕНИЕ: всегда LineString, даже если несколько сегментов
         coords = [(p['lon'], p['lat']) for p in points]
-        self.track_line = LineString(coords)  # ← LineString, а не MultiLineString!
-
-        # Также создаём общий трек как GeoDataFrame для надёжности
-        self.track_gdf = gpd.GeoDataFrame(
-            geometry=[self.track_line],
-            crs="EPSG:4326"
-        )
+        self.track_line = LineString(coords)
 
         total_dist = calculate_total_distance(points)
         ascent, descent = calculate_elevation_gain(points)
-        print(f"GPX загружен: {len(points)} точек, {total_dist:.1f} км, +{ascent:.0f}/-{descent:.0f} м")
-
-    # ========================================================================
-    # ЗАГРУЗКА OSM
-    # ========================================================================
+        print(f"✓ GPX загружен: {len(points)} точек, {total_dist:.1f} км, +{ascent:.0f}/-{descent:.0f} м")
 
     def load_osm(self):
-        """Полная загрузка всех ЛП по Методике 2023"""
+        """Загрузка данных из OSM"""
         if self.track_line is None:
             raise ValueError("Сначала загрузите GPX")
 
         bbox = bbox_buffer(self.track_line, self.osm_buffer_km)
-
-        overpass_query = f"""
+        
+        # Запрос для ЛП
+        lp_query = f"""
 [out:json][timeout:300][bbox:{bbox}];
 (
   node["mountain_pass"="yes"];
   node["natural"="saddle"];
   node["natural"="peak"];
-  way["natural"="canyon"]; relation["natural"="canyon"];
+  way["natural"="canyon"];
   way["waterway"="canyon"];
-  way["waterway"~"river|stream|canyon"];
-  way["natural"~"ridge|arete"]["name"];
-  way["natural"="ridge"];
-    way["natural"="arete"];
+  way["waterway"~"river|stream"];
+  way["natural"~"ridge|arete"];
+);
+out geom;
+"""
+        
+        # Запрос для terrain (ПП)
+        terrain_query = f"""
+[out:json][timeout:300][bbox:{bbox}];
+(
+  way["landuse"="forest"];
+  way["natural"="wood"];
+  way["natural"="scrub"];
+  way["natural"="wetland"];
+  way["natural"="scree"];
+  way["natural"="sand"];
+  way["natural"="glacier"];
+  way["natural"="bare_rock"];
+  relation["landuse"="forest"];
+  relation["natural"="wood"];
+  relation["natural"="wetland"];
 );
 out geom;
 """
 
+        print(f"\n📡 Загрузка OSM (буфер {self.osm_buffer_km} км)...")
+        
+        # Загружаем ЛП
+        lp_data = self._fetch_overpass(lp_query)
+        self._process_lp_osm(lp_data)
+        
+        # Загружаем terrain
+        terrain_data = self._fetch_overpass(terrain_query)
+        self._process_terrain_osm(terrain_data)
+
+    def _fetch_overpass(self, query: str) -> dict:
+        """Запрос к Overpass API"""
         SERVERS = [
             "https://overpass.private.coffee/api/interpreter",
             "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter",
-            "https://overpass.osm.jp/api/interpreter",
         ]
 
-        print(f"\nЗагрузка всех ЛП (буфер {self.osm_buffer_km} км)...")
-        osm_data = None
         for i, url in enumerate(SERVERS, 1):
             try:
                 print(f"  Попытка {i}: {url.split('/')[2]}")
-                r = requests.post(url, data={"data": overpass_query}, timeout=300)
+                r = requests.post(url, data={"data": query}, timeout=300)
                 r.raise_for_status()
-                osm_data = r.json()
-                print(f"  Успешно! {len(osm_data['elements'])} объектов")
-                break
+                data = r.json()
+                print(f"  ✓ Получено {len(data.get('elements', []))} объектов")
+                return data
             except Exception as e:
-                print(f"  Ошибка: {e}")
-                if i == len(SERVERS): raise
-                time.sleep(3)
+                print(f"  ✗ Ошибка: {e}")
+                if i == len(SERVERS):
+                    raise
+                time.sleep(2)
 
-        self._process_osm(osm_data)
-
-    def _safe_float(self, value, default=None):
-        """Безопасное преобразование в float (особенно для ele из OSM)"""
-        if value is None:
-            return default
-        try:
-            return float(str(value).strip())
-        except (ValueError, TypeError):
-            return default
-
-    def _process_osm(self, osm_data: dict):
-        """Обработка данных OSM с учётом гребней"""
-        from shapely.geometry import LineString, Point
-
-        empty_point_gdf = gpd.GeoDataFrame(
-            columns=['name', 'ele', 'category', 'geometry'], crs="EPSG:4326"
-        )
-        empty_line_gdf = gpd.GeoDataFrame(
-            columns=['name', 'geometry'], crs="EPSG:4326"
-        )
-
-        self.passes_gdf = empty_point_gdf.copy()
-        self.peaks_gdf = empty_point_gdf.copy()
-        self.canyons_gdf = empty_line_gdf.copy()
-        self.rivers_gdf = empty_line_gdf.copy()
-        self.ridges_gdf = empty_line_gdf.copy()  # ← НОВОЕ!
-
+    def _process_lp_osm(self, osm_data: dict):
+        """Обработка ЛП из OSM"""
         passes, peaks, canyons, rivers, ridges = [], [], [], [], []
 
         for el in osm_data.get('elements', []):
-            if 'tags' not in el:
-                continue
-
-            tags = el['tags']
+            tags = el.get('tags', {})
             name = tags.get('name', 'Без имени')
             ele = self._safe_float(tags.get('ele'))
 
-            # === НОДЫ (точки) ===
             if el['type'] == 'node' and 'lon' in el and 'lat' in el:
                 point = Point(el['lon'], el['lat'])
 
                 if tags.get('mountain_pass') == 'yes' or tags.get('natural') == 'saddle':
                     passes.append({
-                        'name': name,
-                        'ele': ele,
+                        'name': name, 'ele': ele,
                         'category': tags.get('category', 'н/к'),
                         'geometry': point
                     })
-
                 elif tags.get('natural') == 'peak':
                     peaks.append({
-                        'name': name,
-                        'ele': ele,
+                        'name': name, 'ele': ele,
                         'category': tags.get('category', 'н/к'),
                         'geometry': point
                     })
 
-            # === ВЕЙСЫ (линии) ===
             elif el['type'] == 'way' and 'geometry' in el:
-                coords = [(p['lon'], p['lat']) for p in el['geometry'] if 'lon' in p and 'lat' in p]
+                coords = [(p['lon'], p['lat']) for p in el['geometry'] if 'lon' in p]
                 if len(coords) < 2:
                     continue
                 line = LineString(coords)
 
-                # Каньоны
                 if tags.get('natural') == 'canyon' or tags.get('waterway') == 'canyon':
                     canyons.append({'name': name, 'geometry': line})
-
-                # Реки
-                elif tags.get('waterway') in ('river', 'stream', 'canal', 'ditch'):
-                    if line.length > 0.002:  # ~200-300 м
-                        rivers.append({'name': name or 'Река', 'geometry': line})
-
-                # ← НОВОЕ: Гребни (ridge/arete)
+                elif tags.get('waterway') in ('river', 'stream'):
+                    rivers.append({
+                        'name': name or 'Река',
+                        'width': tags.get('width'),
+                        'intermittent': tags.get('intermittent'),
+                        'waterway': tags.get('waterway'),
+                        'geometry': line
+                    })
                 elif tags.get('natural') in ('ridge', 'arete'):
                     ridges.append({'name': name or 'Гребень', 'geometry': line})
 
-        # Заполняем GeoDataFrame
-        if passes:
-            self.passes_gdf = gpd.GeoDataFrame(passes, crs="EPSG:4326")
-        if peaks:
-            self.peaks_gdf = gpd.GeoDataFrame(peaks, crs="EPSG:4326")
-        if canyons:
-            self.canyons_gdf = gpd.GeoDataFrame(canyons, crs="EPSG:4326")
-        if rivers:
-            self.rivers_gdf = gpd.GeoDataFrame(rivers, crs="EPSG:4326")
-        if ridges: 
-            self.ridges_gdf = gpd.GeoDataFrame(ridges, crs="EPSG:4326")
+        # Создаём GeoDataFrame
+        self.passes_gdf = gpd.GeoDataFrame(passes, crs="EPSG:4326") if passes else gpd.GeoDataFrame()
+        self.peaks_gdf = gpd.GeoDataFrame(peaks, crs="EPSG:4326") if peaks else gpd.GeoDataFrame()
+        self.canyons_gdf = gpd.GeoDataFrame(canyons, crs="EPSG:4326") if canyons else gpd.GeoDataFrame()
+        self.rivers_gdf = gpd.GeoDataFrame(rivers, crs="EPSG:4326") if rivers else gpd.GeoDataFrame()
+        self.ridges_gdf = gpd.GeoDataFrame(ridges, crs="EPSG:4326") if ridges else gpd.GeoDataFrame()
 
-        print(f"OSM загружено:")
-        print(f"  Перевалы: {len(passes)}")
-        print(f"  Вершины:  {len(peaks)}")
-        print(f"  Каньоны:  {len(canyons)}")
-        print(f"  Реки:     {len(rivers)} (для переправ)")
-        print(f"  Гребни:   {len(ridges)} (для траверсов)")
+        print(f"  ЛП: перевалы={len(passes)}, вершины={len(peaks)}, каньоны={len(canyons)}, "
+              f"реки={len(rivers)}, гребни={len(ridges)}")
 
-    def categorize_track_segments(self):
-        """Категоризация всех сегментов трека с автоопределением траверсов"""
-        print("\n=== Категоризация сегментов трека ===")
-        
-        from .categorizer import TrackSegmentCategorizer
-        
+    def _process_terrain_osm(self, osm_data: dict):
+        """Обработка terrain для ПП"""
+        terrain_collections = {t: [] for t in TERRAIN_MAPPING.keys()}
+
+        for el in osm_data.get('elements', []):
+            tags = el.get('tags', {})
+            
+            if el['type'] != 'way' or 'geometry' not in el:
+                continue
+
+            coords = [(p['lon'], p['lat']) for p in el['geometry'] if 'lon' in p]
+            if len(coords) < 3:
+                continue
+
+            # Замыкаем полигон
+            if coords[0] != coords[-1]:
+                coords.append(coords[0])
+
+            try:
+                from shapely.geometry import Polygon
+                poly = Polygon(coords)
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+            except:
+                continue
+
+            # Определяем тип terrain
+            terrain_type = self._classify_terrain(tags)
+            if terrain_type and terrain_type in terrain_collections:
+                terrain_collections[terrain_type].append({
+                    'geometry': poly,
+                    'name': tags.get('name', terrain_type)
+                })
+
+        # Создаём GeoDataFrame для каждого типа
+        for terrain_type, features in terrain_collections.items():
+            if features:
+                self.terrain_gdf[terrain_type] = gpd.GeoDataFrame(features, crs="EPSG:4326")
+
+        total_terrain = sum(len(v) for v in self.terrain_gdf.values())
+        print(f"  Terrain: {total_terrain} полигонов ({len(self.terrain_gdf)} типов)")
+
+    def _classify_terrain(self, tags: dict) -> Optional[str]:
+        """Классификация terrain по тегам OSM"""
+        landuse = tags.get('landuse')
+        natural = tags.get('natural')
+        wetland = tags.get('wetland')
+
+        if landuse == 'forest' or natural == 'wood':
+            leaf_type = tags.get('leaf_type')
+            if leaf_type == 'broadleaved':
+                return 'forest_light'
+            return 'forest_medium'
+
+        if natural == 'scrub':
+            scrub_type = tags.get('scrub')
+            if scrub_type == 'dwarf_pine':
+                return 'forest_hard'
+            return 'scrub'
+
+        if natural == 'wetland':
+            if wetland == 'marsh':
+                return 'wetland_easy'
+            elif wetland == 'bog':
+                return 'wetland_medium'
+            elif wetland == 'swamp':
+                return 'wetland_hard'
+            return 'wetland_easy'
+
+        if natural == 'scree':
+            return 'scree_small'
+        if natural == 'bare_rock':
+            return 'scree_large'
+        if natural == 'sand':
+            return 'sand'
+        if natural == 'glacier':
+            return 'glacier'
+
+        return None
+
+    def _safe_float(self, value, default=None):
+        if value is None:
+            return default
+        try:
+            return float(str(value).strip())
+        except:
+            return default
+
+    def check_obstacles(self):
+        """Проверка всех ЛП"""
+        print("\n🔍 Проверка локальных препятствий...")
+
+        # Точечные ЛП (перевалы, вершины)
+        for obj_type, gdf_attr in [('pass', 'passes_gdf'), ('peak', 'peaks_gdf'), ('canyon', 'canyons_gdf')]:
+            gdf = getattr(self, gdf_attr, None)
+            if gdf is not None and not gdf.empty:
+                visited, nearby = find_closest_obstacles(
+                    self.track_line, gdf,
+                    self.zachet_radius_km, self.display_radius_km
+                )
+                setattr(self, f"visited_{obj_type}s", visited)
+                setattr(self, f"nearby_{obj_type}s", nearby)
+                setattr(self, f"all_{obj_type}s", gdf)
+                print(f"  {obj_type}: зачтено={len(visited)}, рядом={len(nearby)}")
+
+        # Переправы (пересечения с реками)
+        if self.rivers_gdf is not None and not self.rivers_gdf.empty:
+            crossings = self._find_river_crossings()
+            self.visited_crossings = crossings
+            print(f"  crossings: зачтено={len(crossings)}")
+
+        # Категоризация сегментов
+        self._categorize_track_segments()
+
+    def _find_river_crossings(self) -> gpd.GeoDataFrame:
+        """Поиск пересечений трека с реками"""
+        intersections = []
+
+        for _, river in self.rivers_gdf.iterrows():
+            if self.track_line.intersects(river.geometry):
+                inter = self.track_line.intersection(river.geometry)
+                if not inter.is_empty:
+                    points = [inter] if inter.geom_type == 'Point' else list(inter.geoms) if hasattr(inter, 'geoms') else []
+                    for pt in points:
+                        if pt.geom_type == 'Point':
+                            intersections.append({
+                                'geometry': pt,
+                                'name': river.get('name', 'Река'),
+                                'width': river.get('width'),
+                                'intermittent': river.get('intermittent'),
+                                'waterway': river.get('waterway'),
+                            })
+
+        return gpd.GeoDataFrame(intersections, crs="EPSG:4326") if intersections else gpd.GeoDataFrame()
+
+    def _categorize_track_segments(self):
+        """Категоризация сегментов трека"""
+        print("\n📊 Категоризация участков трека...")
+
         categorizer = TrackSegmentCategorizer(
             track_points=self.track_points,
             terrain_gdf=self.terrain_gdf,
             ridges_gdf=self.ridges_gdf
         )
-        
-        # Получаем ВСЕ сегменты (включая н/к)
-        all_segments = categorizer.categorize_segments(
-            min_segment_length_m=50,
+
+        self.categorized_segments = categorizer.categorize_segments(
+            min_segment_length_m=100,
             include_noncategorized=True,
             detect_traverses=True
         )
-        
-        self.categorized_segments = all_segments
-        
-        # Фильтруем только препятствия (для ЛП)
-        obstacles = [s for s in all_segments if s.is_obstacle()]
-        
-        # Выделяем траверсы
+
+        obstacles = [s for s in self.categorized_segments if s.is_obstacle]
         traverses = [s for s in obstacles if s.is_traverse]
-        
-        print(f"Найдено сегментов: {len(all_segments)}")
-        print(f"  - Препятствий (ЛП): {len(obstacles)}")
-        print(f"  - Траверсов гребней: {len(traverses)}")
-        
-        if traverses:
-            print("\nОбнаруженные траверсы:")
-            for i, t in enumerate(traverses, 1):
-                conf_label = t.get_confidence_label()
-                ridge_mark = " (вдоль гребня OSM)" if t.near_ridge else ""
-                print(f"  {i}. {t.category} к.т.: {t.length_m/1000:.2f} км, "
-                      f"уклон {t.slope_degrees:.1f}°, {conf_label} уверенность{ridge_mark}")
-        
-        return all_segments
 
-    def _element_to_geometry(self, element):
-        """Вспомогательная функция — безопасно превращает way/relation → LineString/Polygon"""
-        if element['type'] == 'way' and 'geometry' in element:
-            coords = [(p['lon'], p['lat']) for p in element['geometry']]
-            if len(coords) >= 2:
-                return LineString(coords)
-        return None
-
-    def _map_osm_to_terrain(self, tags: dict) -> Optional[str]:
-        """Маппинг OSM тегов на типы terrain"""
-        if tags.get("landuse") == "forest" or tags.get("natural") == "wood":
-            return "forest"  # Дальше классифицировать по density если есть
-        elif tags.get("natural") == "scrub":
-            return "scrub"
-        elif tags.get("natural") == "wetland":
-            return "wetland"
-        elif tags.get("natural") in ["scree", "bare_rock"]:
-            return "scree"
-        elif tags.get("natural") == "sand":
-            return "sand"
-        elif tags.get("natural") == "glacier":
-            return "glacier"
-        return None
-
-    # ========================================================================
-    # ПРОВЕРКА ПРЕПЯТСТВИЙ
-    # ========================================================================
-    def check_obstacles(self):
-        """Проверка всех локальных препятствий"""
-        print("=== Проверка локальных препятствий (ЛП) ===")
-
-        # 1-3. Точечные и линейные ЛП из OSM (как раньше)
-        for obj_type, gdf_attr in [
-            ('pass',   'passes_gdf'),
-            ('peak',   'peaks_gdf'),
-            ('canyon', 'canyons_gdf'),
-        ]:
-            gdf = getattr(self, gdf_attr, None)
-            if gdf is not None and not gdf.empty:
-                visited, nearby = find_closest_obstacles(
-                    self.track_line,
-                    gdf,
-                    self.zachet_radius_km,
-                    self.display_radius_km
-                )
-                setattr(self, f"visited_{obj_type}s", visited)
-                setattr(self, f"nearby_{obj_type}s",  nearby)
-                print(f"{obj_type.capitalize()}s: {len(visited)} зачтено, {len(nearby)} рядом")
-
-        # 2. Переправы
-        if self.rivers_gdf is not None and not self.rivers_gdf.empty:
-            intersections = []
-            for _, river in self.rivers_gdf.iterrows():
-                if self.track_line.intersects(river.geometry):
-                    inter = self.track_line.intersection(river.geometry)
-                    if not inter.is_empty:
-                        if inter.geom_type == 'Point':
-                            intersections.append({'geometry': inter, 'name': river.get('name', 'Река')})
-                        elif hasattr(inter, 'geoms'):
-                            for pt in inter.geoms:
-                                if pt.geom_type == 'Point':
-                                    intersections.append({'geometry': pt, 'name': river.get('name', 'Река')})
-
-            self.visited_crossings = gpd.GeoDataFrame(
-                intersections, crs="EPSG:4326"
-            ) if intersections else gpd.GeoDataFrame(columns=['geometry', 'name'], crs="EPSG:4326")
-
-            print(f"Переправы: {len(self.visited_crossings)} зачтено")
-        else:
-            self.visited_crossings = gpd.GeoDataFrame(columns=['geometry', 'name'], crs="EPSG:4326")
-
-        # === 3. НОВОЕ: Категоризация сегментов (включая траверсы) ===
-        self.categorize_track_segments()
-
-        print("=== Проверка ЛП завершена ===\n")
-    # ========================================================================
-    # РАСЧЕТ СЛОЖНОСТИ
-    # ========================================================================
+        print(f"  Всего сегментов: {len(self.categorized_segments)}")
+        print(f"  Препятствий (ЛП): {len(obstacles)}")
+        print(f"  Траверсов: {len(traverses)}")
 
     def calculate_complexity(self) -> CalculationResults:
-        """Расчёт категории сложности с учётом сегментов-траверсов"""
+        """Полный расчёт сложности"""
         if not self.track_line:
             raise ValueError("GPX не загружен")
 
         L_mar = calculate_total_distance(self.track_points)
         ascent, descent = calculate_elevation_gain(self.track_points)
 
-        # ШАГ 1: Предварительная категория
+        # Шаг 1: Предварительная категория
         preliminary_category = self._determine_preliminary_category(L_mar)
 
-        # ШАГ 2: Локальные препятствия (с траверсами из сегментов!)
+        # Шаг 2: ЛП
         lp_results = {}
         LP_b = 0.0
 
         for obstacle_type, strategy in self.strategies.items():
             obstacles_gdf = self._get_obstacles_for_type(obstacle_type)
-            
             if obstacles_gdf is not None and len(obstacles_gdf) > 0:
-                print(f"Обрабатываем {obstacle_type}: {len(obstacles_gdf)} шт.")
-                
-                extra_arg = self.track_points if obstacle_type == 'peak' else None
-                
-                result = strategy.calculate_balls(obstacles_gdf, preliminary_category, extra_arg)
+                extra = self.track_points if obstacle_type == 'peak' else None
+                result = strategy.calculate_balls(obstacles_gdf, preliminary_category, extra)
                 lp_results[obstacle_type] = result
                 LP_b += result.total_balls
 
-        print(f"Итого баллов за ЛП: {LP_b:.1f}")
+        # Шаг 3-9: Остальные расчёты
+        pp_results = self._calculate_pp()
 
-        # ШАГ 3-9: Остальные расчёты (как раньше)
-        pp_results = self._calculate_pp_details()
-        
-        region_data = TABLE_3_REGIONS.get(self.region_code, {'K_t': 1.0, 'G': 1, 'name': 'Неизвестный'})
+        region_data = TABLE_3_REGIONS.get(self.region_code, {'K_t': 0.5, 'G': 7, 'name': 'Неизвестный'})
         K_t = region_data['K_t']
         G = region_data['G']
 
@@ -448,13 +433,18 @@ out geom;
         delta_H_km = ascent / 1000.0
         K_v = 1 + (delta_H_km / 12)
 
-        autonomy_data = TABLE_4_AUTONOMY[self.autonomy_level]
-        A = autonomy_data['A']
-
+        A = TABLE_4_AUTONOMY[self.autonomy_level]['A']
         R_b = G * K_v * A
-        KS_b = LP_b + PP_b + R_b
 
+        KS_b = LP_b + PP_b + R_b
         final_category = self._determine_category(L_mar, KS_b)
+
+        # Warnings
+        warnings = []
+        for cat in range(final_category + 1, 7):
+            req = TABLE_1_REQUIREMENTS[cat]
+            if KS_b >= req['sum_min']:
+                warnings.append(f"Баллов достаточно для {cat} к.с., но не хватает километража")
 
         scores = RouteScore(
             L_mar=L_mar,
@@ -470,220 +460,156 @@ out geom;
             G=G,
             K_v=K_v,
             A=A,
-            region_name=region_data['name']
+            region_name=region_data['name'],
+            lp_details=lp_results,
+            pp_details=pp_results,
+            warnings=warnings
         )
+
+        self.scores = scores
 
         return CalculationResults(
             route_score=scores,
             visited_passes=self.visited_passes,
             visited_peaks=self.visited_peaks,
             visited_crossings=self.visited_crossings,
+            visited_canyons=self.visited_canyons,
             nearby_passes=self.nearby_passes,
             nearby_peaks=self.nearby_peaks,
-            intersections_gdf=self.intersections_gdf,
+            nearby_canyons=self.nearby_canyons,
+            all_passes=self.all_passes,
+            all_peaks=self.all_peaks,
+            all_canyons=self.all_canyons,
             lp_results=lp_results,
             pp_results=pp_results,
             total_distance=L_mar,
             elevation_gain=(ascent, descent),
-            visited_canyons=self.visited_canyons,
-            nearby_canyons=self.nearby_canyons,
-            categorized_segments=self.categorized_segments  # ← НОВОЕ!
+            categorized_segments=self.categorized_segments
         )
-    def generate_report(self, results: CalculationResults) -> str:
-        """Генерация отчета из результатов"""
-        self.logger.clear()
-        scores = results.route_score
 
-        self.logger.section("【ШАГ 1】 ПРЕДВАРИТЕЛЬНАЯ КАТЕГОРИЯ")
-        self.logger.log(f"L_мар = {scores.L_mar:.2f} км")
-        self.logger.log(f"➜ Предварительная категория: {scores.preliminary_category} к.с.")
-
-        self.logger.section("【ШАГ 2】 ЛОКАЛЬНЫЕ ПРЕПЯТСТВИЯ")
-        for obstacle_type, lp_result in results.lp_results.items():
-            # Логирование деталей из стратегий (они уже в result, но для отчета можно перелогировать)
-            self.logger.log(f"Тип: {obstacle_type}, Баллы: {lp_result.total_balls}")
-
-        self.logger.log(f"➜ ЛП_б = {scores.LP_b} баллов")
-
-        self.logger.section("【ШАГ 3】 ПРОТЯЖЕННЫЕ ПРЕПЯТСТВИЯ")
-        if results.pp_results:
-            for detail in results.pp_results.details:
-                self.logger.log(f"{detail.name}: {detail.length_km:.3f} км × {detail.ball_per_100m} = {detail.score:.2f} баллов")
-            self.logger.log(f"➜ ПП_ор = {results.pp_results.total_score:.2f} баллов")
-
-        self.logger.section("【ШАГ 4】 ГЕОГРАФИЧЕСКИЙ РАЙОН")
-        self.logger.log(f"Район: {scores.region_name}")
-        self.logger.log(f"К_т = {scores.K_t}")
-        self.logger.log(f"Г = {scores.G}")
-
-        self.logger.section("【ШАГ 5】 ПП_б")
-        L = TABLE_1_REQUIREMENTS[scores.preliminary_category]['min_km']
-        self.logger.log(f"ПП_ор (оригинал) = {results.pp_results.total_score if results.pp_results else 0:.2f} баллов")
-        self.logger.log(f"L (норматив) = {L} км")
-        self.logger.log(f"L_мар (факт) = {scores.L_mar:.2f} км")
-        self.logger.log(f"Соотношение: {scores.L_mar:.2f} / {L} = {scores.L_mar / L:.3f}")
-        self.logger.log(f"ПП_б = {scores.K_t} × {results.pp_results.total_score if results.pp_results else 0} × ({scores.L_mar:.2f} / {L})")
-        self.logger.log(f"➜ ПП_б = {scores.PP_b:.2f} баллов")
-
-        self.logger.section("【ШАГ 6】 НАБОР ВЫСОТЫ")
-        self.logger.log(f"Набор: {scores.ascent:.0f} м = {scores.ascent / 1000.0:.3f} км")
-        self.logger.log(f"Сброс: {scores.descent:.0f} м")
-        self.logger.log(f"К_в = 1 + {scores.ascent / 1000.0:.3f} / 12 = {scores.K_v:.3f}")
-
-        self.logger.section("【ШАГ 7】 АВТОНОМНОСТЬ")
-        autonomy_data = TABLE_4_AUTONOMY[self.autonomy_level]
-        self.logger.log(f"{autonomy_data['name']}: А = {scores.A}")
-
-        self.logger.section("【ШАГ 8】 ИНТЕГРАЛЬНАЯ ОЦЕНКА РАЙОНА")
-        self.logger.log("Формула (3): Р_б = Г × К_в × А")
-        self.logger.log(f"Р_б = {scores.G} × {scores.K_v:.3f} × {scores.A} = {scores.R_b:.2f}")
-
-        self.logger.section("【ШАГ 9】 ИТОГОВАЯ ОЦЕНКА")
-        self.logger.log("Формула (4): КС_б = ЛП_б + ПП_б + Р_б")
-        self.logger.log(f"КС_б = {scores.LP_b} + {scores.PP_b:.2f} + {scores.R_b:.2f} = {scores.KS_b:.2f}")
-
-        self.logger.section(f"ИТОГОВАЯ КАТЕГОРИЯ: {scores.category} к.с.")
-        self.logger.log(f"Протяженность: {scores.L_mar:.2f} км")
-        self.logger.log(f"Баллы: {scores.KS_b:.2f}")
-
-        return self.logger.get_log()
-
-    # analyzer.py — правильная версия _get_obstacles_for_type
     def _get_obstacles_for_type(self, obstacle_type: str) -> Optional[gpd.GeoDataFrame]:
-        """Возвращает зачтённые ЛП, включая траверсы из категоризированных сегментов"""
-        
-        # Для траверсов берём из categorized_segments
+        """Получение препятствий по типу"""
         if obstacle_type == 'traverse':
             traverses = [s for s in self.categorized_segments if s.is_traverse]
             if not traverses:
                 return None
-            
-            # Преобразуем в формат словарей для GeoDataFrame
-            traverse_dicts = []
+
+            data = []
             for t in traverses:
                 coords = [(self.track_points[i]['lon'], self.track_points[i]['lat'])
                          for i in range(t.start_idx, t.end_idx + 1)]
-                line = LineString(coords)
-                
-                traverse_dicts.append({
-                    'name': f"Траверс гребня ({t.length_m/1000:.1f} км)",
+                data.append({
+                    'name': f"Траверс ({t.length_m/1000:.1f} км)",
                     'category': t.category,
                     'length_km': t.length_m / 1000,
                     'elevation_change': t.ascent_m,
-                    'geometry': line
+                    'geometry': LineString(coords)
                 })
-            
-            return gpd.GeoDataFrame(traverse_dicts, crs="EPSG:4326")
-        
-        # Для остальных типов — как раньше
+            return gpd.GeoDataFrame(data, crs="EPSG:4326")
+
         mapping = {
-            'pass':      self.visited_passes,
-            'peak':      self.visited_peaks,
-            'canyon':    self.visited_canyons,
-            'crossing':  self.visited_crossings,
+            'pass': self.visited_passes,
+            'peak': self.visited_peaks,
+            'canyon': self.visited_canyons,
+            'crossing': self.visited_crossings,
         }
 
-        raw_obstacles = mapping.get(obstacle_type)
-
-        if raw_obstacles is None:
+        df = mapping.get(obstacle_type)
+        if df is None or (hasattr(df, 'empty') and df.empty):
             return None
+        
+        if not isinstance(df, gpd.GeoDataFrame):
+            return gpd.GeoDataFrame(df, crs="EPSG:4326")
+        return df
 
-        if isinstance(raw_obstacles, list):
-            if len(raw_obstacles) == 0:
-                return None
-            try:
-                return gpd.GeoDataFrame(raw_obstacles, crs="EPSG:4326")
-            except Exception as e:
-                print(f"Ошибка при создании GDF из списка ({obstacle_type}): {e}")
-                return None
-
-        if hasattr(raw_obstacles, 'empty'):
-            if raw_obstacles.empty:
-                return None
-            if not isinstance(raw_obstacles, gpd.GeoDataFrame):
-                try:
-                    return gpd.GeoDataFrame(raw_obstacles, crs="EPSG:4326")
-                except:
-                    return None
-            return raw_obstacles
-
-        return None
-    
     def _determine_preliminary_category(self, L_mar: float) -> int:
-        """Определение предварительной категории"""
         for cat in range(6, 0, -1):
             if L_mar >= TABLE_1_REQUIREMENTS[cat]['min_km']:
                 return cat
         return 1
-    
-
-    def _calculate_pp_details(self) -> PPCalculationResult:
-        """
-        ДЕТАЛЬНЫЙ РАСЧЕТ ПЕРЕСЕЧЕНИЙ С TERRAIN
-        """
-        if not self.terrain_gdf:
-            return PPCalculationResult(0.0, [])
-
-        intersections = []
-        
-        for terrain_type, gdf in self.terrain_gdf.items():
-            try:
-                intersection = self.track_line.intersection(gdf.unary_union)
-                
-                if not intersection.is_empty:
-                    # Длина в метрах
-                    gdf_utm = gdf.to_crs(gdf.estimate_utm_crs())
-                    track_utm = gpd.GeoDataFrame(
-                        geometry=[self.track_line],
-                        crs="EPSG:4326"
-                    ).to_crs(gdf_utm.crs)
-                    
-                    intersection_utm = track_utm.geometry[0].intersection(gdf_utm.unary_union)
-                    
-                    if hasattr(intersection_utm, 'length'):
-                        length_m = intersection_utm.length
-                    else:
-                        length_m = 0
-                    
-                    if length_m > 0:
-                        terrain_info = TERRAIN_MAPPING[terrain_type]
-                        length_km = length_m / 1000
-                        score = (length_m / 100) * terrain_info['ball_per_100m']
-                        
-                        intersections.append(ObstacleDetail(
-                            type=terrain_type,
-                            name=terrain_info['name'],
-                            category=terrain_info['category'],
-                            length_km=length_km,
-                            ball_per_100m=terrain_info['ball_per_100m'],
-                            score=score,
-                            geometry=intersection
-                        ))
-            
-            except Exception as e:
-                pass
-        
-        if intersections:
-            total_score = sum(i.score for i in intersections)
-            self.intersections_gdf = gpd.GeoDataFrame([i.__dict__ for i in intersections], crs="EPSG:4326")
-            return PPCalculationResult(total_score, intersections)
-        else:
-            return PPCalculationResult(0.0, [])
 
     def _determine_category(self, L: float, score: float) -> int:
-        """Определение категории по баллам и протяженности"""
         for cat in range(6, 0, -1):
             req = TABLE_1_REQUIREMENTS[cat]
             if score >= req['sum_min'] and L >= req['min_km']:
                 return cat
         return 1
 
-    # ========================================================================
-    # ЭКСПОРТ ОТЧЕТА
-    # ========================================================================
+    def _calculate_pp(self) -> PPCalculationResult:
+        """Расчёт ПП"""
+        if not self.terrain_gdf:
+            return PPCalculationResult(0.0, [])
+
+        details = []
+        
+        for terrain_type, gdf in self.terrain_gdf.items():
+            if terrain_type not in TERRAIN_MAPPING:
+                continue
+
+            try:
+                intersection = self.track_line.intersection(gdf.unary_union)
+                if intersection.is_empty:
+                    continue
+
+                # Длина в метрах
+                track_gdf = gpd.GeoDataFrame(geometry=[self.track_line], crs="EPSG:4326")
+                utm_crs = track_gdf.estimate_utm_crs()
+                track_utm = track_gdf.to_crs(utm_crs)
+                gdf_utm = gdf.to_crs(utm_crs)
+
+                inter_utm = track_utm.geometry[0].intersection(gdf_utm.unary_union)
+                length_m = inter_utm.length if hasattr(inter_utm, 'length') else 0
+
+                if length_m > 0:
+                    info = TERRAIN_MAPPING[terrain_type]
+                    length_km = length_m / 1000
+                    score = (length_m / 100) * info['ball_per_100m']
+
+                    details.append(ObstacleDetail(
+                        type='terrain',
+                        name=info['name'],
+                        category=info['category'],
+                        length_km=length_km,
+                        ball_per_100m=info['ball_per_100m'],
+                        score=score,
+                        geometry=intersection
+                    ))
+            except Exception as e:
+                print(f"  Ошибка при обработке {terrain_type}: {e}")
+
+        total = sum(d.score for d in details)
+        return PPCalculationResult(total, details)
+
+    def generate_report(self, results: CalculationResults) -> str:
+        """Генерация отчёта"""
+        return self.report_generator.generate_full_report(results)
 
     def export_report(self, filename: str = "report.txt"):
-        """Экспорт отчета в текстовый файл"""
+        """Экспорт отчёта"""
+        if not self.scores:
+            raise ValueError("Сначала выполните calculate_complexity()")
+
+        results = CalculationResults(
+            route_score=self.scores,
+            visited_passes=self.visited_passes,
+            visited_peaks=self.visited_peaks,
+            visited_crossings=self.visited_crossings,
+            visited_canyons=self.visited_canyons,
+            nearby_passes=self.nearby_passes,
+            nearby_peaks=self.nearby_peaks,
+            nearby_canyons=self.nearby_canyons,
+            all_passes=self.all_passes,
+            all_peaks=self.all_peaks,
+            all_canyons=self.all_canyons,
+            lp_results=self.scores.lp_details,
+            pp_results=self.scores.pp_details,
+            total_distance=self.scores.L_mar,
+            elevation_gain=(self.scores.ascent, self.scores.descent),
+            categorized_segments=self.categorized_segments
+        )
+
+        report = self.generate_report(results)
+        
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write(self.logger.get_log())
-        print(f"✓ Отчет сохранен: {filename}")
+            f.write(report)
+        print(f"✓ Отчёт сохранён: {filename}")

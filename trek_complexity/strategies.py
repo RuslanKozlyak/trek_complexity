@@ -2,15 +2,16 @@
 # -*- coding: utf-8 -*-
 """
 Стратегии расчета локальных препятствий (паттерн Strategy)
+ИСПРАВЛЕНО: учёт max_count, сортировка по сложности
 """
 
 from abc import ABC, abstractmethod
+from typing import List, Dict, Optional, Tuple
 import pandas as pd
 import geopandas as gpd
+
 from .models import LPCalculationResult, ObstacleDetail
 from .constants import TABLE_2_LP
-from typing import List, Dict, Optional
-from .utils import extract_category
 
 
 class ObstacleStrategy(ABC):
@@ -18,315 +19,248 @@ class ObstacleStrategy(ABC):
 
     @abstractmethod
     def get_obstacle_type(self) -> str:
-        """Тип препятствия"""
         pass
 
-    def calculate_balls(self, obstacles: gpd.GeoDataFrame,
-                        preliminary_category: int,
-                        track_points: Optional[List[Dict]] = None) -> LPCalculationResult:
-        """Базовый расчет баллов с группировкой по категориям"""
-        if obstacles.empty:
-            return LPCalculationResult(0, [])
-
+    def calculate_balls(self, 
+                       obstacles: gpd.GeoDataFrame,
+                       preliminary_category: int,
+                       track_points: Optional[List[Dict]] = None) -> LPCalculationResult:
+        """
+        Расчёт баллов с учётом max_count из Таблицы 2
+        
+        ВАЖНО: выбираем наиболее сложные препятствия в пределах лимита!
+        """
+        if obstacles is None or obstacles.empty:
+            return LPCalculationResult(
+                obstacle_type=self.get_obstacle_type(),
+                total_balls=0,
+                counted_count=0,
+                total_found=0,
+                max_allowed=0,
+                details=[],
+                skipped_details=[]
+            )
+        
+        # Группируем по категориям
         by_category = self._group_by_category(obstacles)
-
+        
         details = []
+        skipped = []
         total_balls = 0
-
-        for cat in self._get_categories():
+        total_found = len(obstacles)
+        total_counted = 0
+        total_max_allowed = 0
+        
+        # Обрабатываем от сложной категории к простой
+        for cat in self._get_categories_sorted():
             if cat not in by_category:
                 continue
-
+            
             obstacle_list = by_category[cat]
-            if cat not in TABLE_2_LP[self.get_obstacle_type()]:
+            
+            if cat not in TABLE_2_LP.get(self.get_obstacle_type(), {}):
                 continue
-
-            max_count = TABLE_2_LP[self.get_obstacle_type()][cat]['max_count'].get(preliminary_category, 0)
-            ball = TABLE_2_LP[self.get_obstacle_type()][cat]['ball']
-
-            counted = self._filter_and_count(obstacle_list, cat, max_count, track_points)
-
+            
+            table_entry = TABLE_2_LP[self.get_obstacle_type()][cat]
+            max_count = table_entry['max_count'].get(preliminary_category, 0)
+            ball = table_entry['ball']
+            
+            total_max_allowed += max_count
+            
+            # Сортируем по сложности (высота, длина и т.д.)
+            sorted_obstacles = self._sort_by_difficulty(obstacle_list, track_points)
+            
+            # Берём только max_count лучших
+            counted = sorted_obstacles[:max_count]
+            not_counted = sorted_obstacles[max_count:]
+            
             for obs in counted:
                 detail = self._create_detail(obs, cat, ball)
+                detail.is_counted = True
+                detail.categorization_reason = f"Зачтено: {cat}, {ball} баллов (лимит {max_count})"
                 details.append(detail)
-                total_balls += detail.balls
+                total_balls += ball
+                total_counted += 1
+            
+            for obs in not_counted:
+                detail = self._create_detail(obs, cat, ball)
+                detail.is_counted = False
+                detail.categorization_reason = f"НЕ зачтено: превышен лимит {max_count} для {cat}"
+                detail.balls = 0
+                skipped.append(detail)
+        
+        return LPCalculationResult(
+            obstacle_type=self.get_obstacle_type(),
+            total_balls=total_balls,
+            counted_count=total_counted,
+            total_found=total_found,
+            max_allowed=total_max_allowed,
+            details=details,
+            skipped_details=skipped
+        )
 
-        return LPCalculationResult(total_balls, details)
-
-    # strategies.py — финальная версия БЕЗ логгера, только print()
     def _group_by_category(self, obstacles: gpd.GeoDataFrame) -> Dict[str, List]:
-        """Группировка по категориям + вывод в консоль препятствий без категории"""
-        if obstacles.empty:
-            return {}
-
+        """Группировка по категориям"""
         by_category = {}
-        missing_category_objects = []
-
+        
         for idx, row in obstacles.iterrows():
             raw_cat = row.get('category')
-
-            # Если нет категории — пробуем другие теги
+            
             if pd.isna(raw_cat) or raw_cat is None:
                 raw_cat = (
                     row.get('cat') or
                     row.get('difficulty') or
                     row.get('climbing:grade') or
-                    row.get('sac_scale')
+                    row.get('sac_scale') or
+                    'н/к'
                 )
-
-                # Формируем понятное сообщение
-                name = row.get('name', f"Без имени (id={idx})")
-                ele = row.get('ele', '—')
-                if pd.notna(ele) and ele != '—':
-                    ele_str = f"{float(ele):.0f} м"
-                else:
-                    ele_str = "—"
-                missing_category_objects.append(f" • {name} (высота: {ele_str})")
-
-            # Нормализуем категорию
-            cat = self._normalize_category(str(raw_cat) if raw_cat else 'н/к')
+            
+            cat = self._normalize_category(str(raw_cat))
             by_category.setdefault(cat, []).append(row)
-
-        # === КРАСИВЫЙ ВЫВОД В КОНСОЛЬ ===
-        if missing_category_objects:
-            total = len(obstacles)
-            missed = len(missing_category_objects)
-
-            type_names = {
-                'pass': 'перевалов',
-                'peak': 'вершин',
-                'canyon': 'каньонов',
-                'traverse': 'траверсов',
-                'crossing': 'переправ',
-                'water_route': 'водных участков'
-            }
-            obj_name = type_names.get(self.get_obstacle_type(), 'препятствий')
-
-            print(f"\nВнимание: У {missed}/{total} {obj_name} НЕТ категории сложности!")
-            print("   Эти объекты получили «н/к»:")
-            for item in missing_category_objects[:15]:
-                print(f"   {item}")
-            if len(missing_category_objects) > 15:
-                print(f"   ... и ещё {len(missing_category_objects) - 15} объектов")
-            print()  # пустая строка
-
+        
         return by_category
 
     def _normalize_category(self, cat: str) -> str:
         """Нормализация категории"""
         cat_upper = str(cat).upper().strip()
-        if cat_upper in ['Н/К', 'НК', 'N/K']:
+        
+        if cat_upper in ['Н/К', 'НК', 'N/K', 'NC', '']:
             return 'н/к'
-        return cat_upper
+        
+        # Преобразуем кириллицу/латиницу
+        replacements = {
+            'А': 'А', 'A': 'А',
+            'Б': 'Б', 'B': 'Б',
+        }
+        for old, new in replacements.items():
+            cat_upper = cat_upper.replace(old, new)
+        
+        # Проверяем формат
+        if cat_upper in ['1А', '1Б', '2А', '2Б', '3А', '3Б']:
+            return cat_upper
+        
+        return 'н/к'
+
+    def _get_categories_sorted(self) -> List[str]:
+        """Категории от сложной к простой"""
+        return ['3Б', '3А', '2Б', '2А', '1Б', '1А', 'н/к']
 
     @abstractmethod
     def _get_categories(self) -> List[str]:
-        """Список категорий для типа"""
         pass
 
     @abstractmethod
-    def _filter_and_count(self, obstacle_list: List, cat: str, max_count: int,
-                          track_points: Optional[List[Dict]] = None) -> List:
-        """Фильтрация и подсчет с учетом специфики типа"""
+    def _sort_by_difficulty(self, obstacles: List, track_points: Optional[List[Dict]]) -> List:
+        """Сортировка по сложности (для выбора лучших)"""
         pass
 
     @abstractmethod
     def _create_detail(self, obs: Dict, cat: str, ball: float) -> ObstacleDetail:
-        """Создание детали для типа"""
         pass
 
 
 class PassStrategy(ObstacleStrategy):
-    """Стратегия для перевалов (Таблица 2, раздел 2)"""
+    """Стратегия для перевалов"""
 
     def get_obstacle_type(self) -> str:
         return 'pass'
 
     def _get_categories(self) -> List[str]:
-        return ['н/к', '1А', '1Б', '2А', '2Б']
+        return ['н/к', '1А', '1Б', '2А', '2Б', '3А', '3Б']
 
-    def _filter_and_count(self, obstacle_list: List, cat: str, max_count: int,
-                          track_points: Optional[List[Dict]] = None) -> List:
-        return obstacle_list[:max_count]
+    def _sort_by_difficulty(self, obstacles: List, track_points=None) -> List:
+        """Сортируем по высоте (выше = сложнее)"""
+        def get_ele(obs):
+            ele = obs.get('ele')
+            return float(ele) if ele and not pd.isna(ele) else 0
+        
+        return sorted(obstacles, key=get_ele, reverse=True)
 
-    def _create_detail(self, obs: Dict, cat: str, ball: float) -> ObstacleDetail:
+    def _create_detail(self, obs, cat: str, ball: float) -> ObstacleDetail:
+        ele = obs.get('ele')
         return ObstacleDetail(
             type='pass',
-            name=obs['name'],
+            name=obs.get('name', 'Перевал'),
             category=cat,
-            ele=obs['ele'],
-            balls=ball
+            ele=float(ele) if ele and not pd.isna(ele) else None,
+            balls=ball,
+            geometry=obs.get('geometry'),
+            source='osm'
         )
 
 
 class PeakStrategy(ObstacleStrategy):
-    """Стратегия для вершин (Таблица 2, раздел 3)"""
+    """Стратегия для вершин"""
 
     def get_obstacle_type(self) -> str:
         return 'peak'
 
     def _get_categories(self) -> List[str]:
-        return ['н/к', '1А', '1Б', '2А']
+        return ['н/к', '1А', '1Б', '2А', '2Б']
 
-    def _filter_and_count(self, obstacle_list: List, cat: str, max_count: int,
-                          track_points: Optional[List[Dict]] = None) -> List:
-        filtered = []
-        if cat in ['н/к', '1А'] and track_points:
+    def _sort_by_difficulty(self, obstacles: List, track_points=None) -> List:
+        """Сортируем по высоте И превышению над треком"""
+        min_track_ele = 0
+        if track_points:
             min_track_ele = min(p['ele'] for p in track_points)
-            for peak in obstacle_list:
-                elevation_gain = peak['ele'] - min_track_ele
-                if elevation_gain >= 300:
-                    filtered.append(peak)
-        else:
-            filtered = obstacle_list
-        return filtered[:max_count]
+        
+        def get_difficulty(obs):
+            ele = obs.get('ele')
+            if ele and not pd.isna(ele):
+                ele = float(ele)
+                # Превышение над минимумом трека
+                gain = ele - min_track_ele
+                return gain
+            return 0
+        
+        return sorted(obstacles, key=get_difficulty, reverse=True)
 
-    def _create_detail(self, obs: Dict, cat: str, ball: float) -> ObstacleDetail:
+    def _create_detail(self, obs, cat: str, ball: float) -> ObstacleDetail:
+        ele = obs.get('ele')
         return ObstacleDetail(
             type='peak',
-            name=obs['name'],
+            name=obs.get('name', 'Вершина'),
             category=cat,
-            ele=obs['ele'],
-            balls=ball
+            ele=float(ele) if ele and not pd.isna(ele) else None,
+            balls=ball,
+            geometry=obs.get('geometry'),
+            source='osm'
         )
 
 
-class WaterRouteStrategy(ObstacleStrategy):
-    """Стратегия для водных участков (Таблица 2, раздел 6)"""
-
-    def get_obstacle_type(self) -> str:
-        return 'water_route'
-
-    def _get_categories(self) -> List[str]:
-        return ['н/к', '1 к.т.', '2 к.т.', '3 к.т.', '4 к.т.']
-
-    def _filter_and_count(self, obstacle_list: List, cat: str, max_count: int,
-                          track_points: Optional[List[Dict]] = None) -> List:
-        # Берем только самый сложный
-        category_order = {'н/к': 0, '1 к.т.': 1, '2 к.т.': 2, '3 к.т.': 3, '4 к.т.': 4}
-        
-        max_obstacle = None
-        max_category_value = 0
-
-        for obs in obstacle_list:
-            obs_cat = self._normalize_category_water(obs['category'])
-            cat_value = category_order.get(obs_cat, 0)
-
-            if cat_value > max_category_value:
-                max_category_value = cat_value
-                max_obstacle = obs
-
-        if max_obstacle:
-            length_km = max_obstacle.get('length_km', 0)
-            if length_km >= 50:
-                return [max_obstacle]
-        return []
-
-    def _create_detail(self, obs: Dict, cat: str, ball: float) -> ObstacleDetail:
-        balls_map = {'н/к': 4, '1 к.т.': 8, '2 к.т.': 16, '3 к.т.': 28, '4 к.т.': 40}
-        ball = balls_map.get(cat, 0)
-        return ObstacleDetail(
-            type='water_route',
-            name=obs['name'],
-            category=cat,
-            length_km=obs.get('length_km'),
-            balls=ball
-        )
-
-    def _normalize_category_water(self, cat: str) -> str:
-        """Нормализация категории водных участков"""
-        cat_str = str(cat).strip()
-        if 'н/к' in cat_str.lower():
-            return 'н/к'
-        elif '1' in cat_str:
-            return '1 к.т.'
-        elif '2' in cat_str:
-            return '2 к.т.'
-        elif '3' in cat_str:
-            return '3 к.т.'
-        elif '4' in cat_str:
-            return '4 к.т.'
-        return 'н/к'
-    
-# strategies.py — добавь эти классы
-
-class CanyonStrategy(ObstacleStrategy):
-    def get_obstacle_type(self) -> str:
-        return 'canyon'
-
-    def _get_categories(self) -> List[str]:
-        return ['н/к', '1А', '1Б', '2А']
-
-    def _filter_and_count(self, obstacle_list: List, cat: str, max_count: int, track_points=None) -> List:
-        filtered = []
-        for canyon in obstacle_list:
-            # Для н/к и 1А — длина > 200 м
-            if hasattr(canyon.geometry, 'length'):
-                length_m = canyon.geometry.length * 111000  # грубо в метры
-                if cat in ['н/к', '1А'] and length_m < 200:
-                    continue
-            filtered.append(canyon)
-        return filtered[:max_count]
-
-    def _create_detail(self, obs: Dict, cat: str, ball: float) -> ObstacleDetail:
-        length_m = obs.geometry.length * 111000 if hasattr(obs.geometry, 'length') else None
-        return ObstacleDetail(
-            type='canyon',
-            name=obs.get('name', 'Каньон'),
-            category=cat,
-            length_m=length_m,
-            balls=ball
-        )
-# strategies.py — НОВАЯ ВЕРСИЯ CrossingStrategy с автокатегоризацией
 class CrossingStrategy(ObstacleStrategy):
+    """Стратегия для переправ с автокатегоризацией по ширине"""
+
     def get_obstacle_type(self) -> str:
         return 'crossing'
 
     def _get_categories(self) -> List[str]:
         return ['н/к', '1А', '1Б', '2А', '2Б']
 
-    def _filter_and_count(self, obstacle_list: List, cat: str, max_count: int, track_points=None) -> List:
-        return obstacle_list[:max_count]
-
-    def _create_detail(self, obs: Dict, cat: str, ball: float) -> ObstacleDetail:
-        name = obs.get('name', 'Река без названия')
-        return ObstacleDetail(
-            type='crossing',
-            name=f"Переправа через {name}",
-            category=cat,
-            balls=ball
-        )
-
-    # ← ГЛАВНОЕ: ПЕРЕОПРЕДЕЛЯЕМ _group_by_category ДЛЯ ПЕРЕПРАВ
     def _group_by_category(self, obstacles: gpd.GeoDataFrame) -> Dict[str, List]:
-        if obstacles.empty:
-            return {}
-
+        """Переопределяем с автокатегоризацией по ширине"""
         by_category = {}
-        auto_categorized = 0
-
+        
         for idx, row in obstacles.iterrows():
-            # 1. Пытаемся взять явную категорию
             raw_cat = row.get('category') or row.get('difficulty') or row.get('ford')
-
+            
             if raw_cat and not pd.isna(raw_cat):
                 cat = self._normalize_category(str(raw_cat))
             else:
-                # 2. АВТОКАТЕГОРИЗАЦИЯ по ширине и характеру
+                # Автокатегоризация по ширине
                 width_str = row.get('width')
                 intermittent = row.get('intermittent') == 'yes'
                 waterway = row.get('waterway', '')
-
+                
                 try:
                     width = float(width_str) if width_str else None
-                except:
+                except (ValueError, TypeError):
                     width = None
-
+                
                 if intermittent or waterway in ['ditch', 'drain']:
-                    cat = 'н/к'  # пересыхающая или канава
+                    cat = 'н/к'
                 elif width is None:
-                    # Нет ширины → консервативно 1А
-                    cat = '1А'
+                    cat = '1А'  # консервативно
                 elif width < 5:
                     cat = 'н/к'
                 elif width < 10:
@@ -337,41 +271,142 @@ class CrossingStrategy(ObstacleStrategy):
                     cat = '2А'
                 else:
                     cat = '2Б'
-
-                auto_categorized += 1
-
+            
             by_category.setdefault(cat, []).append(row)
-
-        # Выводим статистику
-        total = len(obstacles)
-        if auto_categorized > 0:
-            print(f"\nПереправы: Автоматически категоризировано {auto_categorized}/{total} "
-                  f"({auto_categorized/total*100:.1f}%) по ширине реки")
-            print(f"   н/к (<5м): {len(by_category.get('н/к', []))}")
-            print(f"   1А (5–10м): {len(by_category.get('1А', []))}")
-            print(f"   1Б (10–25м): {len(by_category.get('1Б', []))}")
-            print(f"   2А (25–50м): {len(by_category.get('2А', []))}")
-            print(f"   2Б (>50м): {len(by_category.get('2Б', []))}\n")
-
+        
         return by_category
-    
-# strategies.py
+
+    def _sort_by_difficulty(self, obstacles: List, track_points=None) -> List:
+        """Сортируем по ширине реки"""
+        def get_width(obs):
+            width = obs.get('width')
+            try:
+                return float(width) if width else 0
+            except:
+                return 0
+        
+        return sorted(obstacles, key=get_width, reverse=True)
+
+    def _create_detail(self, obs, cat: str, ball: float) -> ObstacleDetail:
+        name = obs.get('name', 'Река')
+        return ObstacleDetail(
+            type='crossing',
+            name=f"Переправа через {name}",
+            category=cat,
+            balls=ball,
+            geometry=obs.get('geometry'),
+            source='osm'
+        )
+
+
 class TraverseStrategy(ObstacleStrategy):
-    def get_obstacle_type(self): return 'traverse'
+    """Стратегия для траверсов гребней"""
 
-    def _get_categories(self): return ['1А', '1Б', '2А', '2Б', '3А', '3Б']
+    def get_obstacle_type(self) -> str:
+        return 'traverse'
 
-    def _filter_and_count(self, obstacle_list, cat, max_count, track_points=None):
-        # Сортируем по сложности (по перепаду высот)
-        sorted_list = sorted(obstacle_list, key=lambda x: x['elevation_change'], reverse=True)
-        return sorted_list[:max_count]
+    def _get_categories(self) -> List[str]:
+        return ['н/к', '1А', '1Б', '2А', '2Б']
 
-    def _create_detail(self, obs, cat, ball):
+    def _sort_by_difficulty(self, obstacles: List, track_points=None) -> List:
+        """Сортируем по длине и перепаду высот"""
+        def get_difficulty(obs):
+            length = obs.get('length_km', 0) or 0
+            elevation = obs.get('elevation_change', 0) or 0
+            return length * 10 + elevation / 100
+        
+        return sorted(obstacles, key=get_difficulty, reverse=True)
+
+    def _create_detail(self, obs, cat: str, ball: float) -> ObstacleDetail:
         return ObstacleDetail(
             type='traverse',
-            name=obs['name'],
+            name=obs.get('name', 'Траверс гребня'),
             category=cat,
-            length_km=obs['length_km'],
-            elevation_change=obs['elevation_change'],
-            balls=ball
+            length_km=obs.get('length_km'),
+            elevation_change=obs.get('elevation_change'),
+            balls=ball,
+            is_traverse=True,
+            geometry=obs.get('geometry'),
+            source='gpx_analysis'
+        )
+
+
+class CanyonStrategy(ObstacleStrategy):
+    """Стратегия для каньонов"""
+
+    def get_obstacle_type(self) -> str:
+        return 'canyon'
+
+    def _get_categories(self) -> List[str]:
+        return ['н/к', '1А', '1Б', '2А', '2Б']
+
+    def _sort_by_difficulty(self, obstacles: List, track_points=None) -> List:
+        """Сортируем по длине"""
+        def get_length(obs):
+            if hasattr(obs, 'geometry') and hasattr(obs.geometry, 'length'):
+                return obs.geometry.length * 111000
+            return 0
+        
+        return sorted(obstacles, key=get_length, reverse=True)
+
+    def _create_detail(self, obs, cat: str, ball: float) -> ObstacleDetail:
+        length_m = None
+        if hasattr(obs, 'geometry') and hasattr(obs.geometry, 'length'):
+            length_m = obs.geometry.length * 111000
+        
+        return ObstacleDetail(
+            type='canyon',
+            name=obs.get('name', 'Каньон'),
+            category=cat,
+            length_m=length_m,
+            balls=ball,
+            geometry=obs.get('geometry'),
+            source='osm'
+        )
+
+
+class WaterRouteStrategy(ObstacleStrategy):
+    """Стратегия для водных участков (сплав)"""
+
+    def get_obstacle_type(self) -> str:
+        return 'water_route'
+
+    def _get_categories(self) -> List[str]:
+        return ['н/к', '1 к.т.', '2 к.т.', '3 к.т.', '4 к.т.']
+
+    def _sort_by_difficulty(self, obstacles: List, track_points=None) -> List:
+        category_order = {'н/к': 0, '1 к.т.': 1, '2 к.т.': 2, '3 к.т.': 3, '4 к.т.': 4}
+        
+        def get_difficulty(obs):
+            cat = self._normalize_category_water(obs.get('category', 'н/к'))
+            return category_order.get(cat, 0)
+        
+        return sorted(obstacles, key=get_difficulty, reverse=True)
+
+    def _normalize_category_water(self, cat: str) -> str:
+        cat_str = str(cat).strip().lower()
+        if 'н/к' in cat_str or 'nc' in cat_str:
+            return 'н/к'
+        elif '1' in cat_str:
+            return '1 к.т.'
+        elif '2' in cat_str:
+            return '2 к.т.'
+        elif '3' in cat_str:
+            return '3 к.т.'
+        elif '4' in cat_str:
+            return '4 к.т.'
+        return 'н/к'
+
+    def _create_detail(self, obs, cat: str, ball: float) -> ObstacleDetail:
+        balls_map = {'н/к': 4, '1 к.т.': 8, '2 к.т.': 16, '3 к.т.': 28, '4 к.т.': 40}
+        actual_ball = balls_map.get(cat, 0)
+        
+        return ObstacleDetail(
+            type='water_route',
+            name=obs.get('name', 'Водный участок'),
+            category=cat,
+            length_km=obs.get('length_km'),
+            balls=actual_ball,
+            geometry=obs.get('geometry'),
+            source='osm'
         )
